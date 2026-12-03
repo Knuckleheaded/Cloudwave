@@ -247,6 +247,7 @@ function sanitizeTheme(t) {
   out.img = Math.round(num(t.img, 0, 9e15, 0));
   out.dim = Math.round(num(t.dim, 0, 90, 40));
   out.blur = Math.round(num(t.blur, 0, 40, 0));
+  out.pan = Math.round(num(t.pan, 10, 95, 50)); // panel opacity (%) while a picture is shown
   return out;
 }
 
@@ -349,7 +350,7 @@ function parseThemeCode(s) {
     } else j = JSON.parse(s);
   } catch { return null; }
   if (j && j.cloudwaveTheme) j = j.cloudwaveTheme;
-  return j ? sanitizeTheme({ n: j.n, m: j.m, r: j.r, c: j.c, dim: j.dim, blur: j.blur }) : null;
+  return j ? sanitizeTheme({ n: j.n, m: j.m, r: j.r, c: j.c, dim: j.dim, blur: j.blur, pan: j.pan }) : null;
 }
 // A .cwtheme file: { cloudwaveTheme: {…}, image?: "data:image/webp;base64,…" }. Anything else → code.
 function parseThemeFile(txt) {
@@ -360,7 +361,7 @@ function parseThemeFile(txt) {
     return t ? { t, image: null } : null;
   }
   const c = j.cloudwaveTheme;
-  const t = sanitizeTheme({ n: c.n, m: c.m, r: c.r, c: c.c, dim: c.dim, blur: c.blur });
+  const t = sanitizeTheme({ n: c.n, m: c.m, r: c.r, c: c.c, dim: c.dim, blur: c.blur, pan: c.pan });
   if (!t) return null;
   if (j.image == null) return { t, image: null };
   const image = dataUrlToBlob(j.image);
@@ -442,6 +443,7 @@ function setBgImage(url, t) {
     st.setProperty('--bgimg-dim', String(t.dim / 100));
     st.setProperty('--bgimg-blur', t.blur + 'px');
     st.setProperty('--bgimg-scale', String(1 + t.blur / 250)); // hide the soft edges blur leaves
+    st.setProperty('--panel-a', t.pan + '%');
   }
   if (url === bgImgShown) return;
   bgImgShown = url;
@@ -2519,7 +2521,7 @@ function shareTheme(t, imgBlob) {
   file.onclick = async () => {
     file.disabled = true;
     try {
-      const out = { cloudwaveTheme: { v: 1, n: t.n, m: t.m, r: t.r, c: t.c, dim: t.dim, blur: t.blur } };
+      const out = { cloudwaveTheme: { v: 1, n: t.n, m: t.m, r: t.r, c: t.c, dim: t.dim, blur: t.blur, pan: t.pan } };
       if (t.img) {
         let b = imgBlob;
         if (!b) { const r = await fetch(themeImgUrl(t)); if (!r.ok) throw new Error('picture not found'); b = await r.blob(); }
@@ -2585,7 +2587,7 @@ function importThemeDialog(body) {
 function themeEditor(body, existing) {
   const cur = String(S.set.theme);
   const src = existing || (cur.startsWith('custom:') && customThemeById(cur.slice(7))) || (THEMES.find((t) => t.id === cur) || THEMES[0]).base;
-  const draft = sanitizeTheme({ id: existing ? existing.id : undefined, n: existing ? existing.n : 'My theme', m: src.m, r: src.r, c: Object.assign({}, src.c), img: existing ? existing.img : 0, dim: existing ? existing.dim : 40, blur: existing ? existing.blur : 0 });
+  const draft = sanitizeTheme({ id: existing ? existing.id : undefined, n: existing ? existing.n : 'My theme', m: src.m, r: src.r, c: Object.assign({}, src.c), img: existing ? existing.img : 0, dim: existing ? existing.dim : 40, blur: existing ? existing.blur : 0, pan: existing ? existing.pan : 50 });
   // undefined = picture unchanged, null = removed, { full, thumb } = new picture (uploaded on Save)
   let imgChange;
   const close = body.querySelector('.dlg-close');
@@ -2642,7 +2644,11 @@ function themeEditor(body, existing) {
   const blur = h('input', { type: 'range', min: '0', max: '40', step: '1', value: String(draft.blur), class: 'range' });
   const blurLabel = h('span', { class: 'rlabel', text: draft.blur + 'px' });
   blur.oninput = () => { draft.blur = Math.round(num(blur.value, 0, 40, 0)); blurLabel.textContent = draft.blur + 'px'; live(); };
+  const pan = h('input', { type: 'range', min: '10', max: '95', step: '1', value: String(draft.pan), class: 'range' });
+  const panLabel = h('span', { class: 'rlabel', text: draft.pan + '%' });
+  pan.oninput = () => { draft.pan = Math.round(num(pan.value, 10, 95, 50)); panLabel.textContent = draft.pan + '%'; live(); };
   const imgOpts = [
+    h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Panels' }), h('span', { text: 'How solid the panels are over the picture. Lower shows more of it.' })), h('div', { class: 'cpair' }, pan, panLabel)),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Dim' }), h('span', { text: 'Fades the picture into the background colour so text stays readable.' })), h('div', { class: 'cpair' }, dim, dimLabel)),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Blur' }), h('span', { text: 'Softens busy pictures.' })), h('div', { class: 'cpair' }, blur, blurLabel)),
   ];
