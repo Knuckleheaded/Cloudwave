@@ -128,10 +128,13 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SIGNED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
         run: |
           $notes = "release-notes/$env:TAG.md"
           $body = if (Test-Path $notes) { Get-Content $notes -Raw } else { "Cloudwave $env:TAG" }
-          $body = $body.TrimEnd() + "`n`nSHA-256: ``$env:HASH```n`n<sub>Built by GitHub Actions from commit $env:GITHUB_SHA.</sub>`n"
+          $body = $body.TrimEnd() + "`n`nSHA-256: ``$env:HASH``"
+          if ($env:SIGNED -eq 'true') { $body += "`n`nFree code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)." }
+          $body += "`n`n<sub>Built by GitHub Actions from commit $env:GITHUB_SHA.</sub>`n"
           Set-Content -Path notes.md -Value $body -Encoding utf8
           gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
           if ($LASTEXITCODE -eq 0) {

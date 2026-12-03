@@ -87,6 +87,15 @@ nothing. Eco mode pauses everything while the window is in the background.
 Grab **`Cloudwave.exe`** from [Releases](../../releases). It's a single portable exe: no installer. You need Windows 10 or
 11 with the [WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (already included in Windows 11).
 
+### 🔏 Code signing
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by
+[SignPath Foundation](https://signpath.org/).
+
+> Cloudwave has applied to the SignPath Foundation's open-source program. Until it's approved, releases are unsigned,
+> so Windows SmartScreen may warn: click **More info → Run anyway**. Every release is built from this repository by
+> [GitHub Actions](.github/workflows/release.yml), and its SHA-256 fingerprint is listed in the release notes.
+
 ## 🛠 Build from source
 
 Requires [Rust](https://rustup.rs) (stable, MSVC toolchain).
