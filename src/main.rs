@@ -3,6 +3,7 @@
 mod discord;
 mod dpapi;
 mod net;
+mod update;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -420,6 +421,10 @@ fn close_bridge(bridge: &mut Option<Bridge>, why: &str) {
 }
 
 fn main() {
+    // Started by the previous version right after an update: let it close first.
+    if let Some(pid) = std::env::args().find_map(|a| a.strip_prefix("--updated-from=").and_then(|p| p.parse::<u32>().ok())) {
+        update::wait_for_process(pid);
+    }
     let data_dir = net::data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
     // Finish a sign-out from the previous run: wipe the isolated sign-in browser profile.
@@ -431,6 +436,7 @@ fn main() {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let state = Arc::new(net::State::new(data_dir.clone()));
+    update::clean_up(state.update.exe());
     {
         // Account changes are handed to the bridge window on the UI thread; the calling worker
         // thread waits (up to 5 min, so there's time to solve a security check).
@@ -644,6 +650,28 @@ fn main() {
                 "min" => window.set_minimized(true),
                 "max" => window.set_maximized(!window.is_maximized()),
                 "close" => *control_flow = ControlFlow::Exit,
+                // only after a new version was installed: start it and close this one
+                "update-restart" if state.update.installed() => {
+                    let started = state.update.exe().map(|exe| {
+                        let mut c = std::process::Command::new(exe);
+                        c.arg(format!("--updated-from={}", std::process::id()));
+                        if let Some(dir) = exe.parent() {
+                            c.current_dir(dir);
+                        }
+                        c.spawn()
+                    });
+                    match started {
+                        Some(Ok(_)) => *control_flow = ControlFlow::Exit,
+                        other => {
+                            let e = match other {
+                                Some(Err(e)) => e.to_string(),
+                                _ => "Cloudwave.exe not found".into(),
+                            };
+                            net::append_log(&data_dir, &format!("update: restart failed: {e}"));
+                            let _ = webview.evaluate_script("window.cw&&window.cw.onUpdateRestartFailed&&window.cw.onUpdateRestartFailed()");
+                        }
+                    }
+                }
                 "drag" => {
                     let _ = window.drag_window();
                 }

@@ -89,6 +89,9 @@ nothing. Eco mode pauses everything while the window is in the background.
 Grab **`Cloudwave.exe`** from [Releases](../../releases). It's a single portable exe: no installer. You need Windows 10 or
 11 with the [WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (already included in Windows 11).
 
+From v1.3.0 on, Cloudwave tells you when a new version is out, shows what changed, and can update itself with one
+click (or later, if you prefer). You can turn the check off in **Settings → About & privacy**.
+
 ### 🔏 Code signing
 
 Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by
@@ -122,6 +125,7 @@ Releases are built by [GitHub Actions](.github/workflows/release.yml) from the t
 | `src/net.rs` | Local backend the UI talks to (`https://app.localhost/`); calls SoundCloud with your session |
 | `src/discord.rs` | Discord status over the local Discord IPC pipe |
 | `src/dpapi.rs` | Encrypts the saved session with Windows DPAPI |
+| `src/update.rs` | Update check and verified self-update from this repository's releases |
 | `ui/` | The interface: plain HTML, CSS and JS, no framework |
 | `assets/` | Icon, banner and theme artwork |
 | `release-notes/` | Notes shown on each GitHub release |
@@ -140,6 +144,9 @@ Releases are built by [GitHub Actions](.github/workflows/release.yml) from the t
 - Background pictures are decoded and re-encoded before they're saved, so only plain pixels are kept (no metadata,
   no scripts). They stay in `%APPDATA%\Cloudwave\themes` and are only shared when you save a theme file.
 - The Discord status is **off by default** and only talks to the Discord app on your PC.
+- The update check only asks this repository's GitHub releases. An update is installed only when you click
+  **Update now**, and only if it's newer, has the size GitHub lists and matches the SHA-256 checksum GitHub
+  published for it. Your current version is kept until the new one is in place.
 
 ## 📄 License
 

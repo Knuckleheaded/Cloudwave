@@ -384,7 +384,7 @@ function parseThemeFile(txt) {
 }
 const FONTS = ['Segoe UI Variable Text', 'Segoe UI', 'Bahnschrift', 'Cascadia Code', 'Consolas', 'Georgia', 'Trebuchet MS', 'Verdana', 'Candara', 'Corbel', 'Franklin Gothic Medium', 'Arial Black', 'Ink Free', 'Segoe Print', 'Comic Sans MS'];
 
-const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best' };
+const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true };
 const saved = store.get('cw.settings', {}) || {};
 const S = {
   me: null, liked: new Set(), ratings: {}, ratedPl: {}, retiredPl: [], playlists: [], savedPl: new Set(), following: null,
@@ -634,11 +634,12 @@ async function toggleLike(t) {
 // =============================================================================================
 // Small dialogs (create playlist, add to playlist, confirm, import theme)
 // =============================================================================================
-function openDialog(title, content, actions, cls) {
+// canClose (optional) can keep the dialog open, e.g. while an update installs
+function openDialog(title, content, actions, cls, canClose) {
   const back = h('div', { class: 'pop-back' });
   const onEsc = (e) => { if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); close(); } };
   // window-level capture runs before every other key handler, so Esc closes only this dialog
-  const close = () => { back.remove(); window.removeEventListener('keydown', onEsc, true); };
+  const close = () => { if (canClose && !canClose()) return; back.remove(); window.removeEventListener('keydown', onEsc, true); };
   window.addEventListener('keydown', onEsc, true);
   const box = h('div', { class: 'pop' + (cls ? ' ' + cls : ''), role: 'dialog', 'aria-label': title },
     h('div', { class: 'pop-head' }, h('h3', { text: title }), h('button', { class: 'round ghost', title: 'Close (Esc)', onclick: () => close() }, ic('x'))),
@@ -2970,9 +2971,17 @@ function keysTab(body) {
 }
 function aboutTab(body) {
   const li = (t) => h('li', { text: t, style: 'margin:6px 0;color:var(--fg-dim)' });
+  const checkBtn = h('button', { class: 'btn small', onclick: async () => {
+    checkBtn.disabled = true;
+    await checkForUpdates(true);
+    checkBtn.disabled = false;
+  } }, ic('download'), 'Check now');
   body.append(
-    h('h3', { text: 'Cloudwave 1.0' }),
+    h('h3', { text: S.version ? `Cloudwave v${S.version}` : 'Cloudwave' }),
     h('p', { class: 'help', text: 'A native Rust desktop client for SoundCloud.' }),
+    h('h4', { text: 'Updates' }),
+    toggleRow('Check for updates when Cloudwave starts', 'Asks GitHub for new releases and shows what changed. Nothing is installed unless you click Update now.', 'updates'),
+    h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Check for updates' }), h('span', { text: 'Updates are verified against the checksum GitHub publishes before they’re installed.' })), checkBtn),
     h('h4', { text: 'Ad-free by design' }),
     h('p', { class: 'help', text: 'Cloudwave never loads SoundCloud’s web player, ad SDKs or trackers — it talks to the API directly, so banner, video and audio ads are simply never requested.' }),
     h('h4', { text: 'Security' }),
@@ -2982,8 +2991,131 @@ function aboutTab(body) {
       li('The interface can only call read-only API endpoints plus likes; playlist edits happen solely inside the rating engine.'),
       li('Audio and artwork are fetched only from SoundCloud’s CDN hosts over HTTPS; everything else is refused.'),
       li('Strict Content-Security-Policy: no remote or inline scripts, and all track text is rendered as plain text.'),
-      li('No telemetry, no analytics, nothing sent anywhere except SoundCloud.')),
+      li('No telemetry, no analytics. Cloudwave only talks to SoundCloud, plus GitHub to check for updates (you can turn that off above).')),
   );
+}
+
+// =============================================================================================
+// Updates: checked once at startup. The backend only asks this project's GitHub releases, and
+// installs a release only after checking its size and SHA-256 against what GitHub published.
+// =============================================================================================
+const UPD = { open: false, onRestartFail: null };
+const NOTE_LINK = /^https:\/\/(github\.com|soundcloud\.com)\//;
+// Release notes are Markdown; this renders the few constructs they use as plain DOM text (no
+// HTML is ever interpreted). Links open in the browser only if they point to GitHub/SoundCloud.
+function mdInline(s) {
+  const out = [];
+  const re = /\*\*([^*]+)\*\*|`([^`]+)`|\[([^\]]+)\]\(([^)\s]+)\)/g;
+  let last = 0, m;
+  while ((m = re.exec(s))) {
+    if (m.index > last) out.push(s.slice(last, m.index));
+    if (m[1] != null) out.push(h('b', { text: m[1] }));
+    else if (m[2] != null) out.push(h('code', { text: m[2] }));
+    else if (NOTE_LINK.test(m[4])) { const url = m[4]; out.push(h('a', { href: '#', text: m[3], title: url, onclick: (e) => { e.preventDefault(); sendIpc('open:' + url); } })); }
+    else out.push(m[3]);
+    last = re.lastIndex;
+  }
+  if (last < s.length) out.push(s.slice(last));
+  return out;
+}
+function mdBlocks(md) {
+  const nodes = [];
+  let list = null, para = null;
+  const lines = String(md || '').replace(/\r\n?/g, '\n').replace(/<\/?[a-zA-Z][^>]*>/g, '').split('\n');
+  for (const raw of lines) {
+    const line = raw.trim();
+    let m;
+    if (!line) { list = null; para = null; continue; }
+    if ((m = /^#{1,6}\s+(.*)$/.exec(line))) { list = null; para = null; nodes.push(h('h5', null, ...mdInline(m[1]))); continue; }
+    if ((m = /^(?:[-*+]|\d+[.)])\s+(.*)$/.exec(line))) {
+      para = null;
+      if (!list) { list = h('ul'); nodes.push(list); }
+      list.append(h('li', null, ...mdInline(m[1])));
+      continue;
+    }
+    if (list && /^\s{2,}\S/.test(raw)) { list.lastChild.append(' ', ...mdInline(line)); continue; } // wrapped bullet
+    list = null;
+    if (!para) { para = h('p'); nodes.push(para); } else para.append(' ');
+    para.append(...mdInline(line));
+  }
+  return nodes;
+}
+const fmtMB = (n) => (n / 1048576).toFixed(1) + ' MB';
+const fmtDay = (iso) => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }); };
+function showUpdate(info) {
+  if (UPD.open) return;
+  UPD.open = true;
+  const rel = Array.isArray(info.releases) ? info.releases : [];
+  const page = String(info.page || '');
+  let busy = false, finished = false;
+  const notes = h('div', { class: 'upd-notes', tabindex: '0' },
+    ...rel.map((r) => h('section', { class: 'upd-rel' },
+      h('div', { class: 'upd-rel-head' }, h('b', { text: r.name || r.tag }), h('span', { text: fmtDay(r.date) })),
+      ...mdBlocks(r.body))),
+    h('button', { class: 'upd-link', onclick: () => sendIpc('open:' + page) }, ic('ext'), `View ${info.latest} on GitHub`));
+  const bar = h('i');
+  const status = h('span', { class: 'upd-status' });
+  const prog = h('div', { class: 'upd-progress', hidden: true }, h('div', { class: 'upd-bar' }, bar), status);
+  const n = rel.length;
+  const hero = h('div', { class: 'upd-hero' },
+    h('div', { class: 'upd-badge' }, ic('download')),
+    h('div', { class: 'upd-hero-t' },
+      h('b', { text: `Cloudwave ${info.latest} is ready` }),
+      h('span', { text: `You have v${info.current}${n > 1 ? ` · ${n} updates since then` : ''}${info.size ? ` · ${fmtMB(info.size)}` : ''}` })));
+  const later = h('button', { class: 'btn', text: 'Later' });
+  const now = h('button', { class: 'btn primary' }, ic('download'), info.can_install ? 'Update now' : 'Get it on GitHub');
+  const close = openDialog('Update available', [hero, notes, prog], [later, now], 'upd-pop', () => {
+    if (busy) return false;
+    UPD.open = false;
+    return true;
+  });
+  later.onclick = () => close();
+  now.onclick = async () => {
+    if (finished) return;
+    if (!info.can_install) { sendIpc('open:' + page); return; }
+    busy = true; now.disabled = true; later.disabled = true;
+    prog.hidden = false; prog.classList.remove('err');
+    bar.style.width = '0%';
+    status.textContent = 'Downloading…';
+    const tick = setInterval(async () => {
+      try {
+        const p = await getJSON('/update/progress');
+        if (p.total > 0) { bar.style.width = Math.min(100, (p.done / p.total) * 100).toFixed(1) + '%'; status.textContent = `Downloading… ${fmtMB(p.done)} of ${fmtMB(p.total)}`; }
+      } catch { /* next tick */ }
+    }, 250);
+    try {
+      await post('/update/install', {});
+      clearInterval(tick);
+      finished = true;
+      bar.style.width = '100%';
+      status.textContent = `${info.latest} installed. Restarting Cloudwave…`;
+      saveLast(); // so the song you're on comes back after the restart
+      UPD.onRestartFail = () => {
+        busy = false;
+        status.textContent = `${info.latest} is installed. Close and reopen Cloudwave to start using it.`;
+        later.disabled = false; later.textContent = 'Close';
+      };
+      setTimeout(() => sendIpc('update-restart'), 700);
+    } catch (e) {
+      clearInterval(tick);
+      busy = false; now.disabled = false; later.disabled = false;
+      prog.classList.add('err');
+      status.textContent = e.message || String(e);
+      now.replaceChildren(ic('download'), 'Try again');
+    }
+  };
+}
+async function checkForUpdates(manual) {
+  try {
+    const info = await getJSON('/update/check');
+    if (info.newer) showUpdate(info);
+    else if (manual) toast(`You’re on the latest version (v${info.current})`);
+    return info;
+  } catch (e) {
+    if (manual) toast('Couldn’t check for updates: ' + e.message, true);
+    else logUi('update check failed: ' + (e.message || e));
+    return null;
+  }
 }
 
 // =============================================================================================
@@ -3015,6 +3147,7 @@ window.cw = {
   onCaptcha: (open) => {
     if (open) toast('SoundCloud wants a quick security check — complete it in the window that just opened.');
   },
+  onUpdateRestartFailed: () => { if (UPD.onRestartFail) UPD.onRestartFail(); },
 };
 function setFocused(f) {
   if (f === focused && document.body.classList.contains('focused') === f) return;
@@ -3187,8 +3320,11 @@ async function boot() {
   $('#gate-login').disabled = true;
   let s = null;
   try { s = await getJSON('/session'); } catch { /* backend unavailable */ }
+  if (s && typeof s.version === 'string') S.version = s.version.slice(0, 20);
   if (s && s.logged_in) startApp(s.me);
   else showGate(s && s.has_token ? 'Couldn’t reach SoundCloud — check your connection, or sign in again.' : '');
+  // a moment after startup, so it never slows down opening the app
+  if (S.set.updates !== false) setTimeout(() => checkForUpdates(false), 2500);
 }
 boot();
 })();

@@ -6,6 +6,7 @@
 //!   (likes / follows). Playlist writes happen only inside the rating logic here.
 //! - Media / image proxying only accepts https URLs on SoundCloud CDN hosts.
 //! - Every response carries `nosniff`; the page gets a strict CSP (no remote or inline scripts).
+//! - Updates: see `update.rs` (fixed GitHub repository, size + SHA-256 verified before install).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -75,6 +76,7 @@ pub struct State {
     rate_lock: Mutex<()>,
     img: Mutex<ImgCache>,
     bridge: std::sync::OnceLock<Bridge>,
+    pub update: crate::update::Updater,
 }
 
 /// Sends one account-changing request (method, full api-v2 URL, Authorization value, JSON body)
@@ -242,6 +244,7 @@ impl State {
             rate_lock: Mutex::new(()),
             img: Mutex::new(ImgCache { map: HashMap::new(), order: VecDeque::new(), bytes: 0 }),
             bridge: std::sync::OnceLock::new(),
+            update: crate::update::Updater::new(),
         }
     }
 
@@ -947,6 +950,21 @@ impl State {
                 json_resp(if v.get("error").is_some() { 502 } else { 200 }, &v)
             }
             ("POST", "/ratings/retired/delete") => self.delete_retired(req.body()),
+            ("GET", "/update/check") => {
+                let v = self.update.check();
+                json_resp(if v.get("error").is_some() { 502 } else { 200 }, &v)
+            }
+            ("GET", "/update/progress") => json_resp(200, &self.update.progress()),
+            ("POST", "/update/install") => match self.update.install() {
+                Ok(tag) => {
+                    append_log(&self.dir, &format!("update: installed {tag}"));
+                    json_resp(200, &json!({ "ok": true, "tag": tag }))
+                }
+                Err(e) => {
+                    append_log(&self.dir, &format!("update: failed: {e}"));
+                    err(500, &e)
+                }
+            },
             ("POST", "/rate") => self.r_rate(req.body()),
             ("POST", "/pl/create") => self.r_pl("create", req.body()),
             ("POST", "/pl/add") => self.r_pl("add", req.body()),
@@ -980,7 +998,7 @@ impl State {
         self.ensure_ready();
         let me = self.me.read().unwrap().clone();
         let logged = self.token.read().unwrap().is_some();
-        json_resp(200, &json!({ "logged_in": logged && me.is_some(), "has_token": logged, "me": me }))
+        json_resp(200, &json!({ "logged_in": logged && me.is_some(), "has_token": logged, "me": me, "version": crate::update::current_version() }))
     }
 
     fn r_api(&self, body: &[u8]) -> Resp {
