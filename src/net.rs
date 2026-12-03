@@ -207,6 +207,8 @@ fn ui_write_allowed(method: &str, path: &str, my_id: Option<u64>) -> bool {
         ("PUT" | "DELETE", ["users", u, "track_likes", t]) => mine(u) && num(t),
         ("PUT" | "DELETE", ["users", u, "playlist_likes", t]) => mine(u) && num(t),
         ("POST" | "DELETE", ["me", "followings", u]) => num(u),
+        ("PUT" | "DELETE", ["me", "track_reposts", t]) => num(t),
+        ("PUT" | "DELETE", ["me", "playlist_reposts", p]) => num(p),
         _ => false,
     }
 }
@@ -1621,6 +1623,34 @@ fn font_type(b: &[u8]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_writes_are_allowlisted() {
+        let me = Some(42);
+        for (m, p) in [
+            ("PUT", "/users/42/track_likes/7"),
+            ("DELETE", "/users/42/playlist_likes/7"),
+            ("POST", "/me/followings/9"),
+            ("PUT", "/me/track_reposts/123"),
+            ("DELETE", "/me/track_reposts/123"),
+            ("PUT", "/me/playlist_reposts/456"),
+            ("DELETE", "/me/playlist_reposts/456"),
+        ] {
+            assert!(ui_write_allowed(m, p, me), "{m} {p}");
+        }
+        for (m, p) in [
+            ("PUT", "/users/43/track_likes/7"),           // someone else's likes
+            ("POST", "/me/track_reposts/123"),            // wrong method
+            ("PUT", "/me/track_reposts/abc"),             // not an id
+            ("PUT", "/me/track_reposts/123/extra"),       // extra path
+            ("PUT", "/me/track_reposts/"),                // missing id
+            ("DELETE", "/playlists/456"),                 // deleting goes through /pl/delete only
+            ("PUT", "/playlists/456"),                    // edits go through /pl/* only
+            ("PUT", "/me/system_playlist_reposts/1"),     // not supported
+        ] {
+            assert!(!ui_write_allowed(m, p, me), "{m} {p}");
+        }
+    }
 
     #[test]
     fn rating_titles() {

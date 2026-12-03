@@ -384,7 +384,7 @@ function parseThemeFile(txt) {
 }
 const FONTS = ['Segoe UI Variable Text', 'Segoe UI', 'Bahnschrift', 'Cascadia Code', 'Consolas', 'Georgia', 'Trebuchet MS', 'Verdana', 'Candara', 'Corbel', 'Franklin Gothic Medium', 'Arial Black', 'Ink Free', 'Segoe Print', 'Comic Sans MS'];
 
-const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true };
+const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true, starBlink: true, see: 0 };
 const saved = store.get('cw.settings', {}) || {};
 const S = {
   me: null, liked: new Set(), ratings: {}, ratedPl: {}, retiredPl: [], playlists: [], savedPl: new Set(), following: null,
@@ -414,6 +414,10 @@ async function applyAppearance() {
   b.classList.toggle('no-adaptive', !S.set.adaptive);
   b.classList.toggle('no-spin', !S.set.spin);
   b.classList.toggle('no-motion', !S.set.motion);
+  b.classList.toggle('no-star-blink', S.set.starBlink === false);
+  const see = Math.round(num(S.set.see, 0, 90, 0));
+  b.classList.toggle('see-through', see > 0);
+  root.style.setProperty('--see', (100 - see) + '%');
   b.classList.toggle('np-hidden', !S.set.npOpen);
   b.classList.toggle('eco-bg', !!S.set.ecoBg);
   b.style.zoom = String(num(S.set.scale, 0.75, 1.5, 1));
@@ -629,6 +633,107 @@ async function toggleLike(t) {
     paintLikes();
     toast('Could not update like: ' + e.message, true);
   }
+}
+
+// =============================================================================================
+// Reposts (songs and playlists/albums). R reposts the current song, like on SoundCloud.
+// =============================================================================================
+const repostKind = (x) => (x && x.kind === 'playlist' ? 'playlist' : 'track');
+const repostKey = (x) => repostKind(x) + ':' + Number(x.id);
+const ownerOf = (x) => (x && ((x.user && x.user.id) || x.user_id)) || 0;
+const repostBusy = new Set();
+S.reposts = new Set();
+async function loadReposts() {
+  // SoundCloud caps these lists at 200 per page (more is a 400), so follow next_href
+  const get = async (kind) => {
+    try { return [...(await collectIds(`/me/${kind}_reposts/ids?limit=200`))].map((id) => `${kind}:${id}`); }
+    catch { return []; }
+  };
+  const [a, b] = await Promise.all([get('track'), get('playlist')]);
+  S.reposts = new Set([...a, ...b]);
+  paintReposts();
+}
+// Why something can't be reposted ('' = it can). SoundCloud doesn't allow reposting your own
+// uploads/playlists, private ones, or made-for-you mixes.
+function repostBlock(x) {
+  if (!x || !x.id || !S.me) return 'Nothing to repost';
+  if (x.kind === 'system-playlist' || isRatingPl(x)) return 'This can’t be reposted';
+  if (ownerOf(x) === S.me.id) return `You can’t repost your own ${repostKind(x) === 'playlist' ? 'playlist' : 'song'}`;
+  if (x.sharing === 'private') return 'Private ' + (repostKind(x) === 'playlist' ? 'playlists' : 'songs') + ' can’t be reposted';
+  return '';
+}
+const isReposted = (x) => !!(x && x.id && S.reposts.has(repostKey(x)));
+function paintReposts() {
+  const t = S.current, b = $('#btn-repost');
+  const why = t ? repostBlock(t) : 'Repost (R)';
+  b.disabled = !t || !!why;
+  b.classList.toggle('on', !why && isReposted(t));
+  b.title = !t ? 'Repost (R)' : why || (isReposted(t) ? 'Remove repost (R)' : 'Repost (R)');
+  $$('[data-repost]').forEach((x) => { const on = S.reposts.has(x.dataset.repost); x.classList.toggle('on', on); x.title = on ? 'Remove repost' : 'Repost'; });
+}
+// a repost button for a playlist/album page; null if it can't be reposted
+function repostButton(x) {
+  if (repostBlock(x)) return null;
+  const b = h('button', { class: 'iconbtn repostbtn', dataset: { repost: repostKey(x) }, onclick: () => toggleRepost(x) }, ic('repost'));
+  b.classList.toggle('on', isReposted(x));
+  b.title = isReposted(x) ? 'Remove repost' : 'Repost';
+  return b;
+}
+async function toggleRepost(x) {
+  const why = repostBlock(x);
+  if (why) { if (x) toast(why, true); return; }
+  const key = repostKey(x);
+  if (repostBusy.has(key)) return;
+  repostBusy.add(key);
+  const on = S.reposts.has(key);
+  if (on) S.reposts.delete(key); else S.reposts.add(key);
+  paintReposts();
+  try {
+    await api(`/me/${repostKind(x)}_reposts/${Number(x.id)}`, on ? 'DELETE' : 'PUT');
+    repostBanner(x, !on);
+  } catch (e) {
+    if (on) S.reposts.add(key); else S.reposts.delete(key);
+    paintReposts();
+    toast('Couldn’t update the repost: ' + e.message, true);
+  } finally { repostBusy.delete(key); }
+}
+// The "You reposted …" notification that drops in at the top, with Undo.
+let bannerTimer = 0;
+function repostBanner(x, on) {
+  let box = $('#notify');
+  if (!box) { box = h('div', { id: 'notify' }); document.body.append(box); }
+  clearTimeout(bannerTimer);
+  const pl = repostKind(x) === 'playlist';
+  const art = pl ? plArt(x, 't300x300') : tArt(x, 't300x300');
+  const by = pl ? (x.user && x.user.username) || '' : tArtist(x);
+  let card = null;
+  const hide = () => { clearTimeout(bannerTimer); if (!card || !card.isConnected) return; card.classList.add('out'); const c = card; setTimeout(() => c.remove(), 320); };
+  const arm = () => { clearTimeout(bannerTimer); bannerTimer = setTimeout(hide, 4200); };
+  card = h('div', { class: 'nf-card' + (on ? '' : ' removed'), role: 'status' },
+    h('div', { class: 'nf-art' }, art ? imgEl(art) : h('div', { class: 'nf-ph' }, ic(pl ? 'queue' : 'disc')), h('span', { class: 'nf-badge' }, ic('repost'))),
+    h('div', { class: 'nf-text' },
+      h('span', { class: 'nf-kicker', text: on ? 'You reposted' : 'Repost removed' }),
+      h('b', { class: 'nf-title', text: x.title || (pl ? 'Playlist' : 'Song') }),
+      by ? h('span', { class: 'nf-sub', text: (pl ? 'Playlist by ' : '') + by }) : null),
+    h('button', { class: 'nf-undo', text: 'Undo', onclick: () => { hide(); toggleRepost(x); } }));
+  card.addEventListener('mouseenter', () => clearTimeout(bannerTimer));
+  card.addEventListener('mouseleave', arm);
+  box.replaceChildren(card);
+  arm();
+}
+
+// Your playlists: one click to make private; making one public asks first, since everyone can
+// then find it on your profile.
+async function setPlaylistSharing(p, priv) {
+  if (!p || !p.id || !isMine(p)) return;
+  if (!priv && !(await confirmDialog('Make playlist public?', `Anyone will be able to find and play “${p.title}” on SoundCloud, and it will show on your profile.`, 'Make public'))) return;
+  try {
+    await post('/pl/update', { id: Number(p.id), sharing: priv ? 'private' : 'public' });
+    p.sharing = priv ? 'private' : 'public';
+    toast(`“${p.title}” is now ${priv ? 'private' : 'public'}`);
+    await loadPlaylists();
+    if (S.route.v === 'playlist' && String(S.route.id) === String(p.id)) render();
+  } catch (e) { toast('Couldn’t change privacy: ' + e.message, true); }
 }
 
 // =============================================================================================
@@ -1276,6 +1381,7 @@ function updateNowPlaying() {
   $('#pl-quality').textContent = '';
   document.title = t ? `${t.title} · ${tArtist(t)} — Cloudwave` : 'Cloudwave';
   paintLikes();
+  paintReposts();
   repaintStars();
   markPlaying();
   renderNpInfo();
@@ -1915,6 +2021,8 @@ const VIEWS = {
     if (p.sharing === 'private') type.push(' · ', ic('lock'), 'Private');
     const extra = [];
     if (mine) {
+      const priv = p.sharing === 'private';
+      extra.push(h('button', { class: 'pill sharing' + (priv ? '' : ' ok'), title: priv ? 'Only you can see it. Click to make it public' : 'Anyone can see it. Click to make it private', onclick: () => setPlaylistSharing(p, !priv) }, ic(priv ? 'lock' : 'globe'), priv ? 'Private' : 'Public'));
       extra.push(h('button', { class: 'iconbtn', title: 'Edit name / privacy', onclick: () => editPlaylistDialog(p) }, ic('edit')));
       extra.push(h('button', { class: 'iconbtn', title: 'Delete playlist', onclick: () => deletePlaylist(p) }, ic('trash')));
     } else if (!sys && p.id) {
@@ -1922,6 +2030,8 @@ const VIEWS = {
       const sb = h('button', { class: 'iconbtn savebtn' + (saved ? ' on' : ''), title: saved ? 'Remove from your library' : 'Save to your library' }, ic(saved ? 'saved' : 'save'));
       sb.onclick = () => toggleSavePlaylist(p, sb);
       extra.push(sb);
+      const rb = repostButton(p);
+      if (rb) extra.push(rb);
     }
     if (tracks.length) extra.push(h('button', { class: 'iconbtn', title: 'Add all songs to another playlist', onclick: () => addToPlaylistDialog(tracks) }, ic('plus-c')));
     if (p.permalink_url) extra.push(h('button', { class: 'iconbtn', title: 'Open on SoundCloud', onclick: () => sendIpc('open:' + p.permalink_url) }, ic('ext')));
@@ -2289,19 +2399,19 @@ function playlistMenu(e, p) {
     menuItem('play', 'Play', () => go(route, true)),
     menuItem('queue', 'Open', () => go(route)),
     ...folderItems,
-    canSave ? h('hr') : null,
+    canSave || isMine(p) ? h('hr') : null,
     canSave ? menuItem(saved ? 'saved' : 'save', saved ? 'Remove from your library' : 'Save to your library', () => toggleSavePlaylist(p)) : null,
+    !repostBlock(p) ? menuItem('repost', isReposted(p) ? 'Remove repost' : 'Repost', () => toggleRepost(p)) : null,
+    isMine(p) ? menuItem(p.sharing === 'private' ? 'globe' : 'lock', p.sharing === 'private' ? 'Make public…' : 'Make private', () => setPlaylistSharing(p, p.sharing !== 'private')) : null,
     p.user ? menuItem('user', 'Go to ' + (p.user.username || 'owner'), () => go({ v: 'user', id: p.user.id })) : null,
     p.permalink_url ? menuItem('ext', 'Open on SoundCloud', () => sendIpc('open:' + p.permalink_url)) : null,
   ]);
 }
 function trackMenu(e, t, list) {
-  e.preventDefault();
-  const m = $('#ctxmenu');
   const item = menuItem;
   const liked = S.liked.has(t.id);
   const ownPl = list && list.ctx && list.ctx.ownPl;
-  m.replaceChildren(
+  showMenu(e, [
     item('play', 'Play', () => playFrom([t], 0, { name: t.title })),
     item('play-next', 'Play next', () => playNext(t)),
     item('queue', 'Add to queue', () => addToQueue(t)),
@@ -2309,17 +2419,13 @@ function trackMenu(e, t, list) {
     item('plus', 'Add to playlist…', () => addToPlaylistDialog([t])),
     ownPl ? item('trash', 'Remove from this playlist', () => removeFromPlaylist(ownPl, t)) : null,
     item(liked ? 'check' : 'plus-c', liked ? 'Remove from Liked Songs' : 'Save to Liked Songs', () => toggleLike(t)),
+    !repostBlock(t) ? item('repost', isReposted(t) ? 'Remove repost' : 'Repost', () => toggleRepost(t)) : null,
     h('div', { class: 'ctx-stars' }, starsEl(() => ratingOf(t), (n) => { closeMenu(); rate(t, n); }, '', t.id)),
     h('hr'),
     t.user ? item('user', 'Go to artist', () => go({ v: 'user', id: t.user.id })) : null,
     t.permalink_url ? item('ext', 'Open on SoundCloud', () => sendIpc('open:' + t.permalink_url)) : null,
     t.permalink_url ? item('link', 'Copy link', () => navigator.clipboard.writeText(t.permalink_url).then(() => toast('Link copied'), () => toast('Clipboard unavailable', true))) : null,
-  );
-  m.hidden = false;
-  const r = m.getBoundingClientRect(), zoom = num(S.set.scale, 0.75, 1.5, 1);
-  const x = e.clientX / zoom, y = e.clientY / zoom;
-  m.style.left = clamp(x, 8, innerWidth / zoom - r.width - 8) + 'px';
-  m.style.top = clamp(y, 8, innerHeight / zoom - r.height - 8) + 'px';
+  ]);
 }
 
 // =============================================================================================
@@ -2644,6 +2750,10 @@ function appearanceTab(body) {
   };
   const scale = h('select', { class: 'field' }, ...[0.85, 0.9, 1, 1.1, 1.25].map((v) => h('option', { value: String(v), text: Math.round(v * 100) + '%', selected: Number(S.set.scale) === v })));
   scale.onchange = () => { S.set.scale = Number(scale.value); saveSettings(); applyAppearance(); };
+  const seeVal = () => Math.round(num(S.set.see, 0, 90, 0));
+  const see = h('input', { type: 'range', min: '0', max: '90', step: '5', value: String(seeVal()), class: 'range' });
+  const seeLabel = h('span', { class: 'rlabel', text: seeVal() + '%' });
+  see.oninput = () => { S.set.see = Math.round(num(see.value, 0, 90, 0)); seeLabel.textContent = S.set.see + '%'; applyAppearance(); saveSettings(); };
   const fpsSel = h('select', { class: 'field' }, ...[24, 30, 60].map((v) => h('option', { value: String(v), text: v + ' fps', selected: Number(S.set.vizFps) === v })));
   fpsSel.onchange = () => { S.set.vizFps = Number(fpsSel.value); saveSettings(); };
   body.append(
@@ -2656,10 +2766,12 @@ function appearanceTab(body) {
     h('h4', { text: 'Interface' }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'UI scale' }), h('span', { text: 'Zoom the whole interface.' })), scale),
     toggleRow('Glass panels', 'Frosted, translucent panels over the ambient background.', 'glass'),
+    h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Transparency' }), h('span', { text: 'Makes the theme’s panels see-through so the ambient colour shows behind them. 0% is the theme as designed. Themes with a background picture use their own Panels slider.' })), h('div', { class: 'cpair' }, see, seeLabel)),
     toggleRow('Adaptive colours', 'Tint the background with the current cover art.', 'adaptive'),
     toggleRow('Spinning discs', 'Album art spins like a record while playing.', 'spin'),
     toggleRow('Audio visualizer', 'Spectrum ring around the disc, bar meter and bass glow.', 'viz', wakeViz),
     toggleRow('Background motion', 'Slowly drifting ambient colour blobs.', 'motion'),
+    toggleRow('Blinking stars', 'Rating stars flash like a wanted level when you hover or rate. Off: they just light up.', 'starBlink'),
     h('h4', { text: 'Performance' }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Visualizer frame rate' }), h('span', { text: '30 fps uses about half the CPU of 60 fps and looks nearly identical.' })), fpsSel),
     toggleRow('Eco mode in background', 'Pause the visualizer, spinning discs and animations while Cloudwave isn’t the focused window. Music keeps playing.', 'ecoBg', wakeViz),
@@ -2966,7 +3078,7 @@ function discordTab(body) {
   discordTab.paint = paint;
 }
 function keysTab(body) {
-  const keys = [['Space', 'Play / pause'], ['← / →', 'Seek 5 s (Shift: 30 s)'], ['↑ / ↓', 'Volume'], ['Ctrl + → / ←', 'Next / previous track'], ['1 – 5', 'Rate the current song'], ['0', 'Clear rating'], ['L', 'Like / unlike'], ['S', 'Shuffle'], ['R', 'Repeat mode'], ['M', 'Mute'], ['F', 'Immersive mode'], ['Q', 'Toggle now-playing panel'], ['Ctrl + K', 'Search'], ['Ctrl + ,', 'Settings'], ['Alt + ← / →', 'Back / forward'], ['Esc', 'Close dialogs']];
+  const keys = [['Space', 'Play / pause'], ['← / →', 'Seek 5 s (Shift: 30 s)'], ['↑ / ↓', 'Volume'], ['Ctrl + → / ←', 'Next / previous track'], ['1 – 5', 'Rate the current song'], ['0', 'Clear rating'], ['L', 'Like / unlike'], ['R', 'Repost / remove repost'], ['S', 'Shuffle'], ['Ctrl + R', 'Repeat mode'], ['M', 'Mute'], ['F', 'Immersive mode'], ['Q', 'Toggle now-playing panel'], ['Ctrl + K', 'Search'], ['Ctrl + ,', 'Settings'], ['Alt + ← / →', 'Back / forward'], ['Esc', 'Close dialogs']];
   body.append(h('h3', { text: 'Keyboard shortcuts' }), h('p', { class: 'help', text: 'Media keys on your keyboard work too.' }), h('div', { class: 'kbd-list' }, ...keys.flatMap(([k, d]) => [h('kbd', { text: k }), h('span', { text: d })])));
 }
 function aboutTab(body) {
@@ -3165,6 +3277,7 @@ async function startApp(me) {
   paintLikes();
   await loadRatings();
   loadLiked();
+  loadReposts();
   loadPlaylists();
   const last = store.get('cw.last', null);
   if (last && last.t && last.t.id && !S.current) {
@@ -3221,6 +3334,7 @@ function wire() {
   $('#btn-prev').onclick = prev;
   $('#btn-shuffle').onclick = () => setShuffle(!S.set.shuffle);
   $('#btn-repeat').onclick = cycleRepeat;
+  $('#btn-repost').onclick = () => toggleRepost(S.current);
   $('#pl-like').onclick = () => toggleLike(S.current);
   $('#np-like').onclick = () => toggleLike(S.current);
   $('#btn-mute').onclick = () => { S.set.muted = !S.set.muted; paintVolume(); saveSettings(); };
@@ -3284,6 +3398,7 @@ function onKey(e) {
   if (typing || !S.me || document.body.classList.contains('gated')) return;
   if (e.ctrlKey && e.key === 'ArrowRight') { e.preventDefault(); next(false); return; }
   if (e.ctrlKey && e.key === 'ArrowLeft') { e.preventDefault(); prev(); return; }
+  if (e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'r') { e.preventDefault(); if (!e.repeat) cycleRepeat(); return; }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   const k = e.key;
   if (k === ' ') { e.preventDefault(); togglePlay(); }
@@ -3294,7 +3409,7 @@ function onKey(e) {
   else if (/^[0-5]$/.test(k) && S.current) rate(S.current, Number(k));
   else if (k.toLowerCase() === 'l') toggleLike(S.current);
   else if (k.toLowerCase() === 's') setShuffle(!S.set.shuffle);
-  else if (k.toLowerCase() === 'r') cycleRepeat();
+  else if (k.toLowerCase() === 'r') { if (!e.repeat && S.current) toggleRepost(S.current); }
   else if (k.toLowerCase() === 'm') $('#btn-mute').click();
   else if (k.toLowerCase() === 'f') toggleImmersive();
   else if (k.toLowerCase() === 'q') $('#btn-np').click();

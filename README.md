@@ -40,6 +40,7 @@
 - **Search everything** with filters: all · songs · albums · playlists · people
 - **Profiles**: tracks, popular, albums, playlists, reposts, likes, following, followers
 - **Follow and unfollow** right from a profile
+- **Repost** songs, playlists and albums (press **R** for the current song), with Undo
 
 </td>
 </tr>
@@ -49,8 +50,8 @@
 ### ⭐ Ratings and playlists
 - **Rate songs 1–5 stars**; they sort themselves into private SoundCloud playlists
 - Ratings **sync both ways**: songs you add, move or remove in those playlists on SoundCloud show up here
-- Stars **blink on hover**, wanted-level style
-- **Create, rename and delete playlists**; add and remove songs
+- Stars **blink on hover**, wanted-level style (can be turned off)
+- **Create, rename and delete playlists**; add and remove songs; make them public or private
 - **Folders** for your playlists: name them, drag playlists in (kept on this PC)
 - **Save** other people's playlists to your library
 
@@ -62,6 +63,7 @@
 - **Custom themes**: pick 6 colours, name it, share it as a code
 - **Background pictures**: put your own image behind the app, with dim and blur sliders; share it as a theme file
 - **Custom fonts**: any installed font or your own font file
+- **Transparency** slider for the theme's panels
 - Toggle glass panels, spinning discs, visualizer and background motion
 
 </td>
