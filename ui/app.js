@@ -290,7 +290,7 @@ function parseThemeCode(s) {
 }
 const FONTS = ['Segoe UI Variable Text', 'Segoe UI', 'Bahnschrift', 'Cascadia Code', 'Consolas', 'Georgia', 'Trebuchet MS', 'Verdana', 'Candara', 'Corbel', 'Franklin Gothic Medium', 'Arial Black', 'Ink Free', 'Segoe Print', 'Comic Sans MS'];
 
-const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '' };
+const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best' };
 const saved = store.get('cw.settings', {}) || {};
 const S = {
   me: null, liked: new Set(), ratings: {}, ratedPl: {}, playlists: [], savedPl: new Set(), following: null,
@@ -883,23 +883,38 @@ function eqChanged(structural) {
 // =============================================================================================
 const P = { loadId: 0, hls: null, fails: 0, loading: false, resume: null };
 
+// Stream quality setting. SoundCloud decides which streams an account gets (the 256 kbps "hq"
+// AAC stream is only offered to Go+ subscribers); this picks among what's offered.
+const QUALITY = {
+  best: ['Best available', 'Highest bitrate SoundCloud offers you (AAC 256 kbps with Go+).'],
+  standard: ['Standard', 'Up to 160 kbps. Same as SoundCloud without Go+.'],
+  saver: ['Data saver', 'Lowest bitrate available, for slow or metered connections.'],
+};
+function streamKbps(x) {
+  const pre = String(x.preset || ''), m = /_(\d+)k/i.exec(pre);
+  if (m) return Number(m[1]);
+  if (x.quality === 'hq') return 256;
+  if (/opus/i.test(pre)) return 64;
+  return 128; // mp3_0_0 / mp3_1_0 and unknowns
+}
 function pickTranscoding(t) {
   const list = ((t.media && t.media.transcodings) || []).filter((x) => x && x.url && x.format);
-  const score = (x) => {
+  const mode = QUALITY[S.set.quality] ? S.set.quality : 'best';
+  const proto = (x) => {
     const p = x.format.protocol || '', m = x.format.mime_type || '';
     if (/encrypted/i.test(p)) return -1;
-    let s = -1;
-    if (p === 'hls' && /mp4/.test(m) && mseOK(m)) s = 40;
-    else if (p === 'hls' && /mpeg/.test(m) && mseOK('audio/mpeg')) s = 30;
-    else if (p === 'progressive') s = 20;
-    else if (p === 'hls' && mseOK(m)) s = 10;
-    if (s < 0) return s;
-    if (!x.snipped) s += 100;
-    if (x.quality === 'hq') s += 5;
-    return s;
+    if (p === 'hls' && /mp4/.test(m) && mseOK(m)) return 4;
+    if (p === 'hls' && /mpeg/.test(m) && mseOK('audio/mpeg')) return 3;
+    if (p === 'progressive') return 2;
+    if (p === 'hls' && mseOK(m)) return 1;
+    return -1;
   };
-  const best = list.map((x) => [score(x), x]).filter((a) => a[0] >= 0).sort((a, b) => b[0] - a[0])[0];
-  return best ? best[1] : null;
+  const pref = (k) => (mode === 'saver' ? -k : mode === 'standard' ? (k <= 160 ? 1000 + k : -k) : k);
+  // full track over 30 s preview, then the quality preference, then the most reliable protocol
+  const rank = (x) => [x.snipped ? 0 : 1, pref(streamKbps(x)), proto(x)];
+  const cands = list.filter((x) => proto(x) >= 0).map((x) => [rank(x), x]);
+  cands.sort((a, b) => { for (let i = 0; i < 3; i++) if (a[0][i] !== b[0][i]) return b[0][i] - a[0][i]; return 0; });
+  return cands.length ? cands[0][1] : null;
 }
 function qualityLabel(tc) {
   if (tc.snipped) return 'Preview · 30s';
@@ -2214,7 +2229,20 @@ function audioTab(body) {
   const fileIn = h('input', { type: 'file', accept: '.txt,text/plain', hidden: true });
   fileIn.onchange = async () => { const f = fileIn.files && fileIn.files[0]; if (!f) return; if (f.size > 512 * 1024) return toast('File too large', true); ta.value = await f.text(); if (applyImported(ta.value, f.name.replace(/\.txt$/i, '').slice(0, 40))) renderBody(); fileIn.value = ''; };
 
+  const qSel = h('select', { class: 'field' }, ...Object.entries(QUALITY).map(([k, [label]]) => h('option', { value: k, text: label, selected: (S.set.quality || 'best') === k })));
+  const qHelp = h('span', { text: QUALITY[S.set.quality || 'best'][1] });
+  const nowQ = $('#pl-quality').textContent;
+  qSel.onchange = () => {
+    S.set.quality = QUALITY[qSel.value] ? qSel.value : 'best';
+    qHelp.textContent = QUALITY[S.set.quality][1];
+    saveSettings();
+    // switch the current song over at the same position
+    if (S.current && audio.getAttribute('src') !== null) loadTrack(S.current, !audio.paused, audio.currentTime || 0);
+  };
   body.append(
+    h('h3', { text: 'Audio quality' }),
+    h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Stream quality' }), qHelp), qSel),
+    h('p', { class: 'help', text: (nowQ ? `Now playing: ${nowQ}. ` : '') + 'SoundCloud only offers the 256 kbps stream to Go+ subscribers; without Go+, Best available plays the best stream you get.' }),
     h('h3', { text: 'Equalizer' }),
     h('p', { class: 'help', text: '16-band graphic EQ or up to 16 parametric filters, processed in real time. Double-click a slider to reset it; scroll to nudge by 0.5 dB.' }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Enable equalizer' }), h('span', { text: 'Bypass to hear the original stream.' })), sw(e.enabled, (v) => { e.enabled = v; eqChanged(true); })),
@@ -2257,7 +2285,7 @@ function audioTab(body) {
 function openSettings(tab = 'appearance') {
   const modal = $('#modal');
   const body = h('div', { class: 'dlg-body' });
-  const tabs = [['appearance', 'Appearance', 'sparkle'], ['audio', 'Equalizer', 'eq'], ['account', 'Account', 'user'], ['discord', 'Discord status', 'users'], ['keys', 'Shortcuts', 'more'], ['about', 'About & privacy', 'lock']];
+  const tabs = [['appearance', 'Appearance', 'sparkle'], ['audio', 'Audio & EQ', 'eq'], ['account', 'Account', 'user'], ['discord', 'Discord status', 'users'], ['keys', 'Shortcuts', 'more'], ['about', 'About & privacy', 'lock']];
   const nav = h('div', { class: 'dlg-nav' }, h('h2', { text: 'Settings' }));
   const show = (id) => {
     EQV.open = false;

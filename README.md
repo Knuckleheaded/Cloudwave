@@ -26,6 +26,7 @@
 ### 🎧 Listening
 - **Ad-free playback**, sign in with any method (email code, password, Google, Apple)
 - **Spinning-disc** now-playing panel with an audio visualizer
+- **Audio quality setting**: Best available (AAC 256 kbps with Go+), Standard or Data saver
 - **16-band EQ** with presets from [squig.link](https://squig.link) and a limiter
 - **Adaptive colours** that follow the cover art
 - **Discord status**: "Listening to Cloudwave" with song, cover and a Listen button
