@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1260" height="222" viewBox="0 0 1260 222" role="img" aria-label="Cloudwave built-in themes">
+  <g transform="translate(0 0)">
+    <linearGradient id="t0" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ff5a1f"/><stop offset="1" stop-color="#ff2e93"/></linearGradient>
+    <rect width="168" height="104" rx="14" fill="#07070b" stroke="#f4f4f7" stroke-opacity=".12"/>
+    <rect x="10" y="10" width="148" height="44" rx="9" fill="#16161f"/>
+    <rect x="20" y="24" width="98" height="16" rx="8" fill="url(#t0)"/>
+    <circle cx="136" cy="32" r="10" fill="#ff5a1f"/>
+    <text x="14" y="86" font-family="'Segoe UI Variable Display','Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="15" font-weight="700" fill="#f4f4f7">Midnight</text>
+  </g>
+  <g transform="translate(182 0)">
+    <linearGradient id="t1" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#cba6f7"/><stop offset="1" stop-color="#f5c2e7"/></linearGradient>
+    <rect width="168" height="104" rx="14" fill="#11111b" stroke="#cdd6f4" stroke-opacity=".12"/>
+    <rect x="10" y="10" width="148" height="44" rx="9" fill="#1e1e2e"/>
+    <rect x="20" y="24" width="98" height="16" rx="8" fill="url(#t1)"/>
+    <circle cx="136" cy="32" r="10" fill="#cba6f7"/>
+    <text x="14" y="86" font-family="'Segoe UI Variable Display','Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="15" font-weight="700" fill="#cdd6f4">Mocha</text>
+  </g>
+  <g transform="translate(364 0)">
+    <linearGradient id="t2" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#c6a0f6"/><stop offset="1" stop-color="#f5bde6"/></linearGradient>
+    <rect width="168" height="104" rx="14" fill="#181926" stroke="#cad3f5" stroke-opacity=".12"/>
+    <rect x="10" y="10" width="148" height="44" rx="9" fill="#24273a"/>
+    <rect x="20" y="24" width="98" height="16" rx="8" fill="url(#t2)"/>
+    <circle cx="136" cy="32" r="10" fill="#c6a0f6"/>
+    <text x="14" y="86" font-family="'Segoe UI Variable Display','Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="15" font-weight="700" fill="#cad3f5">Macchiato</text>
+  </g>
+  <g transform="translate(546 0)">
+    <linearGradient id="t3" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ca9ee6"/><stop offset="1" stop-color="#f4b8e4"/></linearGradient>
+    <rect width="168" height="104" rx="14" fill="#232634" stroke="#c6d0f5" stroke-opacity=".12"/>
+    <rect x="10" y="10" width="148" height="44" rx="9" fill="#303446"/>
+    <rect x="20" y="24" width="98" height="16" rx="8" fill="url(#t3)"/>
+    <circle cx="136" cy="32" r="10" fill="#ca9ee6"/>
+    <text x="14" y="86" font-family="'Segoe UI Variable Display','Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="15" font-weight="700" fill="#c6d0f5">Frappé</text>
+  </g>
+  <g transform="translate(728 0)">
+    <linearGradient id="t4" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#8839ef"/><stop offset="1" stop-color="#ea76cb"/></linearGradient>
+    <rect width="168" height="104" rx="14" fill="#dce0e8" stroke="#4c4f69" stroke-opacity=".12"/>
+    <rect x="10" y="10" width="148" height="44" rx="9" fill="#eff1f5"/>
+    <rect x="20" y="24" width="98" height="16" rx="8" fill="url(#t4)"/>
+    <circle cx="136" cy="32" r="10" fill="#8839ef"/>
+    <text x="14" y="86" font-family="'Segoe UI Variable Display','Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="15" font-weight="700" fill="#4c4f69">Latte</text>
+  </g>
+  <g transform="translate(910 0)">
+    <linearGradient id="t5" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#fcee0a"/><stop offset="1" stop-color="#ff2a6d"/></linearGradient>
+    <rect width="168" height="104" rx="14" fill="#04040a" stroke="#e6fbff" stroke-opacity=".12"/>
+    <rect x="10" y="10" width="148" height="44" rx="9" fill="#0a0a16"/>
+    <rect x="20" y="24" width="98" height="16" rx="8" fill="url(#t5)"/>
+    <circle cx="136" cy="32" r="10" fill="#fcee0a"/>
+    <text x="14" y="86" font-family="'Segoe UI Variable Display','Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="15" font-weight="700" fill="#e6fbff">Cyberpunk</text>
+  </g>
+  <g transform="translate(1092 0)">
+    <linearGradient id="t6" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#9dff00"/><stop offset="1" stop-color="#00ffa2"/></linearGradient>
+    <rect width="168" height="104" rx="14" fill="#0a0f0a" stroke="#e8ffe8" stroke-opacity=".12"/>
+    <rect x="10" y="10" width="148" height="44" rx="9" fill="#121a12"/>
+    <rect x="20" y="24" width="98" height="16" rx="8" fill="url(#t6)"/>
+    <circle cx="136" cy="32" r="10" fill="#9dff00"/>
+    <text x="14" y="86" font-family="'Segoe UI Variable Display','Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="15" font-weight="700" fill="#e8ffe8">Toxic Lime</text>
+  </g>
+  <g transform="translate(0 118)">
+    <linearGradient id="t7" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ff7a59"/><stop offset="1" stop-color="#c04cfd"/></linearGradient>
+    <rect width="168" height="104" rx="14" fill="#120a1c" stroke="#fbeaff" stroke-opacity=".12"/>
+    <rect x="10" y="10" width="148" height="44" rx="9" fill="#1d1230"/>
+    <rect x="20" y="24" width="98" height="16" rx="8" fill="url(#t7)"/>
+    <circle cx="136" cy="32" r="10" fill="#ff7a59"/>
+    <text x="14" y="86" font-family="'Segoe UI Variable Display','Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="15" font-weight="700" fill="#fbeaff">Sunset Vapor</text>
+  </g>
+  <g transform="translate(182 118)">
+    <linearGradient id="t8" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#22d3ee"/><stop offset="1" stop-color="#3b82f6"/></linearGradient>
+    <rect width="168" height="104" rx="14" fill="#050d14" stroke="#e2f3ff" stroke-opacity=".12"/>
+    <rect x="10" y="10" width="148" height="44" rx="9" fill="#0b1a26"/>
+    <rect x="20" y="24" width="98" height="16" rx="8" fill="url(#t8)"/>
+    <circle cx="136" cy="32" r="10" fill="#22d3ee"/>
+    <text x="14" y="86" font-family="'Segoe UI Variable Display','Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="15" font-weight="700" fill="#e2f3ff">Deep Ocean</text>
+  </g>
+  <g transform="translate(364 118)">
+    <linearGradient id="t9" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ff6b35"/><stop offset="1" stop-color="#f7c548"/></linearGradient>
+    <rect width="168" height="104" rx="14" fill="#0e0806" stroke="#fff1e6" stroke-opacity=".12"/>
+    <rect x="10" y="10" width="148" height="44" rx="9" fill="#1a100c"/>
+    <rect x="20" y="24" width="98" height="16" rx="8" fill="url(#t9)"/>
+    <circle cx="136" cy="32" r="10" fill="#ff6b35"/>
+    <text x="14" y="86" font-family="'Segoe UI Variable Display','Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="15" font-weight="700" fill="#fff1e6">Ember</text>
+  </g>
+  <g transform="translate(546 118)">
+    <linearGradient id="t10" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#e11d48"/><stop offset="1" stop-color="#fb7185"/></linearGradient>
+    <rect width="168" height="104" rx="14" fill="#0b0507" stroke="#fbe9ec" stroke-opacity=".12"/>
+    <rect x="10" y="10" width="148" height="44" rx="9" fill="#170b0f"/>
+    <rect x="20" y="24" width="98" height="16" rx="8" fill="url(#t10)"/>
+    <circle cx="136" cy="32" r="10" fill="#e11d48"/>
+    <text x="14" y="86" font-family="'Segoe UI Variable Display','Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="15" font-weight="700" fill="#fbe9ec">Blood Moon</text>
+  </g>
+  <g transform="translate(728 118)">
+    <linearGradient id="t11" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#34d399"/><stop offset="1" stop-color="#a78bfa"/></linearGradient>
+    <rect width="168" height="104" rx="14" fill="#06101a" stroke="#e6fff7" stroke-opacity=".12"/>
+    <rect x="10" y="10" width="148" height="44" rx="9" fill="#0d1b29"/>
+    <rect x="20" y="24" width="98" height="16" rx="8" fill="url(#t11)"/>
+    <circle cx="136" cy="32" r="10" fill="#34d399"/>
+    <text x="14" y="86" font-family="'Segoe UI Variable Display','Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="15" font-weight="700" fill="#e6fff7">Aurora</text>
+  </g>
+  <g transform="translate(910 118)">
+    <linearGradient id="t12" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#d63f74"/><stop offset="1" stop-color="#9b5de5"/></linearGradient>
+    <rect width="168" height="104" rx="14" fill="#f6e9ee" stroke="#4a2b38" stroke-opacity=".12"/>
+    <rect x="10" y="10" width="148" height="44" rx="9" fill="#fff7fa"/>
+    <rect x="20" y="24" width="98" height="16" rx="8" fill="url(#t12)"/>
+    <circle cx="136" cy="32" r="10" fill="#d63f74"/>
+    <text x="14" y="86" font-family="'Segoe UI Variable Display','Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="15" font-weight="700" fill="#4a2b38">Sakura</text>
+  </g>
+  <g transform="translate(1092 118)">
+    <linearGradient id="t13" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#0284c7"/><stop offset="1" stop-color="#6366f1"/></linearGradient>
+    <rect width="168" height="104" rx="14" fill="#e6edf3" stroke="#1d2a36" stroke-opacity=".12"/>
+    <rect x="10" y="10" width="148" height="44" rx="9" fill="#f8fbfd"/>
+    <rect x="20" y="24" width="98" height="16" rx="8" fill="url(#t13)"/>
+    <circle cx="136" cy="32" r="10" fill="#0284c7"/>
+    <text x="14" y="86" font-family="'Segoe UI Variable Display','Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="15" font-weight="700" fill="#1d2a36">Arctic</text>
+  </g>
+</svg>
