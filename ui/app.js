@@ -3,12 +3,10 @@
 /* Cloudwave UI. All remote text is inserted with textContent (never innerHTML). */
 
 // Diagnostics: script errors and CSP violations go to %APPDATA%\Cloudwave\ui.log
-(() => {
-  const send = (m) => { try { fetch('/log', { method: 'POST', body: String(m).slice(0, 2000) }); } catch { /* ignore */ } };
-  window.addEventListener('error', (e) => send(`error: ${e.message} @${e.filename}:${e.lineno}:${e.colno}`));
-  window.addEventListener('unhandledrejection', (e) => send(`rejection: ${(e.reason && (e.reason.stack || e.reason.message)) || e.reason}`));
-  document.addEventListener('securitypolicyviolation', (e) => send(`csp: ${e.violatedDirective} blocked ${e.blockedURI}`));
-})();
+const logUi = (m) => { try { fetch('/log', { method: 'POST', body: String(m).slice(0, 2000) }).catch(() => {}); } catch { /* ignore */ } };
+window.addEventListener('error', (e) => logUi(`error: ${e.message} @${e.filename}:${e.lineno}:${e.colno}`));
+window.addEventListener('unhandledrejection', (e) => logUi(`rejection: ${(e.reason && (e.reason.stack || e.reason.message)) || e.reason}`));
+document.addEventListener('securitypolicyviolation', (e) => logUi(`csp: ${e.violatedDirective} blocked ${e.blockedURI}`));
 
 // =============================================================================================
 // Utilities
@@ -389,7 +387,7 @@ const FONTS = ['Segoe UI Variable Text', 'Segoe UI', 'Bahnschrift', 'Cascadia Co
 const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best' };
 const saved = store.get('cw.settings', {}) || {};
 const S = {
-  me: null, liked: new Set(), ratings: {}, ratedPl: {}, playlists: [], savedPl: new Set(), following: null,
+  me: null, liked: new Set(), ratings: {}, ratedPl: {}, retiredPl: [], playlists: [], savedPl: new Set(), following: null,
   set: Object.assign({}, DEFAULTS, saved),
   eq: sanitizeEq(saved.eq),
   presets: store.get('cw.presets', {}) || {},
@@ -576,9 +574,30 @@ function rate(t, n) {
   });
 }
 async function loadRatings() {
-  try { const r = await getJSON('/ratings'); S.ratings = r.ratings || {}; S.ratedPl = r.playlists || {}; } catch { /* none */ }
+  try { const r = await getJSON('/ratings'); S.ratings = r.ratings || {}; S.ratedPl = r.playlists || {}; S.retiredPl = r.retired || []; } catch { /* none */ }
   repaintStars();
   renderRatedSidebar();
+  syncRatings(true);
+}
+// Two-way sync with the ★ playlists on SoundCloud (songs added or removed there show up here).
+// Queued behind rating edits so they never race, and at most every 30 s unless forced.
+let ratingsSyncedAt = 0;
+function syncRatings(force) {
+  if (!S.me || (!force && Date.now() - ratingsSyncedAt < 30000)) return rateChain;
+  ratingsSyncedAt = Date.now();
+  rateChain = rateChain.then(async () => {
+    try {
+      const r = await post('/ratings/sync', {});
+      const before = JSON.stringify(S.ratings), retiredBefore = (S.retiredPl || []).length;
+      S.ratings = r.ratings || {}; S.ratedPl = r.playlists || {}; S.retiredPl = r.retired || [];
+      if (JSON.stringify(S.ratings) !== before) { repaintStars(); renderRatedSidebar(); }
+      if (S.retiredPl.length !== retiredBefore) loadPlaylists();
+      const parts = [r.added && `${r.added} added`, r.removed && `${r.removed} removed`, r.changed && `${r.changed} re-rated`, r.merged && `${r.merged} duplicate playlist merged`].filter(Boolean);
+      if (parts.length) toast(`Ratings synced with SoundCloud: ${parts.join(', ')}`);
+      if (r.warnings && r.warnings.length) toast(r.warnings[0], true);
+    } catch (e) { ratingsSyncedAt = 0; logUi('ratings sync failed: ' + (e.message || e)); }
+  });
+  return rateChain;
 }
 
 // =============================================================================================
@@ -646,7 +665,9 @@ function confirmDialog(title, text, okLabel, danger) {
 // Your playlists: create, add/remove songs, rename, delete; save other people's playlists
 // =============================================================================================
 const plOwner = (p) => (p && ((p.user && p.user.id) || p.user_id)) || 0;
-const isRatingPl = (p) => Object.values(S.ratedPl).map(Number).includes(Number(p && p.id));
+// the ★ playlists (and merged duplicates of them) are managed by ratings, never edited directly
+const ratingPlIds = () => new Set(Object.values(S.ratedPl).concat(S.retiredPl || []).map(Number));
+const isRatingPl = (p) => ratingPlIds().has(Number(p && p.id));
 const isMine = (p) => !!(p && S.me && plOwner(p) === S.me.id && p.kind !== 'system-playlist' && !isRatingPl(p));
 const ownPlaylists = () => S.playlists.filter(isMine);
 const plArt = (p, size = 'large') => artUrl(p.artwork_url || p.calculated_artwork_url || (p.tracks && p.tracks[0] && p.tracks[0].artwork_url) || (p.user && p.user.avatar_url), size);
@@ -1044,13 +1065,15 @@ function rankTranscodings(t) {
   cands.sort((a, b) => { for (let i = 0; i < 4; i++) if (a[0][i] !== b[0][i]) return b[0][i] - a[0][i]; return 0; });
   return cands.map((c) => c[1]);
 }
-function qualityLabel(tc) {
+// Songs uploaded since SoundCloud's new streaming pipeline come with adaptive (abr) streams and,
+// without Go+, only a 96 kbps AAC stream; the label says so, so lower quality isn't a surprise.
+const isNewUpload = (t) => ((t && t.media && t.media.transcodings) || []).some((x) => x && isAbr(x));
+function qualityLabel(tc, t) {
   if (tc.snipped) return 'Preview · 30s';
   const pre = String(tc.preset || ''), m = /(aac|mp3|opus)_(\d+)k/i.exec(pre);
-  if (m) return `${m[1].toUpperCase()} ${m[2]} kbps`;
-  if (/mp3/.test(pre)) return 'MP3 128 kbps';
-  if (/opus/.test(pre)) return 'Opus 64 kbps';
-  return (tc.format.mime_type || '').split(';')[0].replace('audio/', '').toUpperCase();
+  const label = m ? `${m[1].toUpperCase()} ${m[2]} kbps` : /mp3/.test(pre) ? 'MP3 128 kbps' : /opus/.test(pre) ? 'Opus 64 kbps'
+    : (tc.format.mime_type || '').split(';')[0].replace('audio/', '').toUpperCase();
+  return isNewUpload(t) ? label + ' (NEW UPLOAD)' : label;
 }
 function setLoading(on) { P.loading = on; $('#btn-play').classList.toggle('loading', on); }
 
@@ -1084,7 +1107,8 @@ async function loadTrack(t, autoplay = true, startAt = 0) {
     if (id !== P.loadId) return;
     if (!tc) throw lastErr || new Error('no playable stream');
     const q = $('#pl-quality');
-    q.textContent = qualityLabel(tc);
+    q.textContent = qualityLabel(tc, full);
+    q.title = isNewUpload(full) ? 'Newer SoundCloud uploads only come in AAC 96 kbps unless you have Go+' : '';
     q.classList.toggle('preview', !!tc.snipped);
     if (info.kind === 'progressive') audio.src = '/media?u=' + enc(info.url);
     else {
@@ -1841,7 +1865,19 @@ const VIEWS = {
     const n = clamp(Number(v.n) || 5, 1, 5);
     const ctx = { name: `${'★'.repeat(n)} Rated ${n}/5`, route: { v: 'rated', n } };
     el.append(spinnerBox());
-    const tracks = await hydrate(ratedIds(n).map((id) => ({ id: Number(id) })));
+    // pick up changes made on SoundCloud first, then show the songs in the playlist's order there
+    await syncRatings(false);
+    if (!alive(tok)) return;
+    let ids = ratedIds(n).map(Number);
+    const plId = S.ratedPl[String(n)];
+    if (plId) {
+      try {
+        const p = await api('/playlists/' + Number(plId));
+        const order = ((p && p.tracks) || []).map((x) => Number(x.id)).filter((id) => S.ratings[String(id)] === n);
+        ids = order.concat(ids.filter((id) => !order.includes(id)));
+      } catch { /* offline: local order */ }
+    }
+    const tracks = await hydrate(ids.map((id) => ({ id })));
     if (!alive(tok)) return;
     const pid = S.ratedPl[String(n)];
     const sync = pid
@@ -2074,16 +2110,123 @@ function renderRatedSidebar() {
   }));
   paintNavActive();
 }
+function sidebarPlaylist(p) {
+  const key = plKey(p);
+  const b = h('button', { class: 'sb-item', draggable: 'true', dataset: { key: 'pl:' + key }, onclick: () => go({ v: 'playlist', id: key }), oncontextmenu: (e) => playlistMenu(e, p) },
+    imgEl(artUrl(p.artwork_url || p.calculated_artwork_url || (p.user && p.user.avatar_url), 'large'), 'sb-art'),
+    h('div', { class: 'sb-meta' }, h('div', { class: 'sb-title', text: p.title || p.short_title || 'Playlist' }), h('div', { class: 'sb-sub' }, p.sharing === 'private' ? ic('lock') : null, `${p.is_album ? 'Album' : 'Playlist'} · ${(p.user && p.user.username) || 'SoundCloud'}`)));
+  b.addEventListener('dragstart', (e) => { e.dataTransfer.setData(FOLDER_DND, String(key)); e.dataTransfer.effectAllowed = 'move'; document.body.classList.add('dragging-pl'); });
+  return b;
+}
 function renderSidebar() {
   const box = $('#sb-playlists');
-  if (!S.playlists.length) { box.replaceChildren(h('div', { class: 'sb-group', style: 'text-transform:none;letter-spacing:0', text: 'No playlists yet' })); return; }
-  box.replaceChildren(...S.playlists.map((p) => {
-    const key = plKey(p);
-    return h('button', { class: 'sb-item', dataset: { key: 'pl:' + key }, onclick: () => go({ v: 'playlist', id: key }), oncontextmenu: (e) => playlistMenu(e, p) },
-      imgEl(artUrl(p.artwork_url || p.calculated_artwork_url || (p.user && p.user.avatar_url), 'large'), 'sb-art'),
-      h('div', { class: 'sb-meta' }, h('div', { class: 'sb-title', text: p.title || p.short_title || 'Playlist' }), h('div', { class: 'sb-sub' }, p.sharing === 'private' ? ic('lock') : null, `${p.is_album ? 'Album' : 'Playlist'} · ${(p.user && p.user.username) || 'SoundCloud'}`)));
-  }));
+  if (!S.playlists.length && !S.folders.length) { box.replaceChildren(h('div', { class: 'sb-group', style: 'text-transform:none;letter-spacing:0', text: 'No playlists yet' })); return; }
+  const byKey = new Map(S.playlists.map((p) => [String(plKey(p)), p]));
+  const filed = new Set();
+  const nodes = [];
+  for (const f of S.folders) {
+    // folders remember playlists that aren't in the library right now (e.g. offline); they
+    // simply aren't shown until they're back
+    const pls = f.items.map((k) => byKey.get(k)).filter(Boolean);
+    pls.forEach((p) => filed.add(String(plKey(p))));
+    const row = h('button', { class: 'sb-item sb-folder' + (f.open ? ' open' : ''), dataset: { folder: f.id }, title: f.open ? 'Close folder' : 'Open folder',
+      onclick: () => { f.open = !f.open; saveFolders(); renderSidebar(); },
+      oncontextmenu: (e) => folderMenu(e, f) },
+      h('div', { class: 'sb-art folder-art' }, ic('folder')),
+      h('div', { class: 'sb-meta' }, h('div', { class: 'sb-title', text: f.name }), h('div', { class: 'sb-sub', text: `Folder · ${pls.length} playlist${pls.length === 1 ? '' : 's'}` })),
+      h('span', { class: 'chev' }, ic('chevron')));
+    setupFolderDrop(row, f.id);
+    nodes.push(row);
+    if (f.open) nodes.push(h('div', { class: 'sb-folder-kids' }, ...(pls.length ? pls.map(sidebarPlaylist) : [h('div', { class: 'sb-folder-empty', text: 'Drag playlists here, or right-click one → Move to folder' })])));
+  }
+  for (const p of S.playlists) if (!filed.has(String(plKey(p)))) nodes.push(sidebarPlaylist(p));
+  box.replaceChildren(...nodes);
   paintNavActive();
+}
+
+// ---- Library folders (on this PC only; SoundCloud has no folders) ----------------------------
+const FOLDER_DND = 'application/x-cloudwave-playlist';
+const FOLDER_MAX = 50, FOLDER_ITEMS_MAX = 1000;
+const PL_KEY_OK = /^(\d{1,15}|soundcloud:system-playlists:[A-Za-z0-9:._-]{1,200})$/;
+// a drop re-renders the sidebar, which detaches the dragged row before its own dragend
+// fires, so the "drop here" hint is cleared at the window level
+for (const t of ['dragend', 'drop']) addEventListener(t, () => document.body.classList.remove('dragging-pl'), true);
+function sanitizeFolders(v) {
+  if (!Array.isArray(v)) return [];
+  const seenIds = new Set(), seenItems = new Set(), out = [];
+  for (const f of v.slice(0, FOLDER_MAX)) {
+    if (!f || typeof f !== 'object' || typeof f.id !== 'string' || !/^[a-z0-9]{4,16}$/.test(f.id) || seenIds.has(f.id)) continue;
+    seenIds.add(f.id);
+    // a playlist lives in one folder at most
+    const items = (Array.isArray(f.items) ? f.items : []).map(String).filter((k) => PL_KEY_OK.test(k) && !seenItems.has(k) && seenItems.add(k)).slice(0, FOLDER_ITEMS_MAX);
+    out.push({ id: f.id, name: cleanThemeName(f.name) || 'Folder', open: f.open !== false, items });
+  }
+  return out;
+}
+S.folders = sanitizeFolders(store.get('cw.folders', []));
+const saveFolders = () => store.set('cw.folders', S.folders);
+const folderOf = (key) => S.folders.find((f) => f.items.includes(String(key))) || null;
+function moveToFolder(key, folderId) {
+  key = String(key);
+  if (!PL_KEY_OK.test(key)) return;
+  for (const f of S.folders) f.items = f.items.filter((k) => k !== key);
+  const f = folderId && S.folders.find((x) => x.id === folderId);
+  if (f) { f.items.unshift(key); f.open = true; }
+  saveFolders();
+  renderSidebar();
+}
+function setupFolderDrop(el, folderId) {
+  if (!el) return;
+  el.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes(FOLDER_DND)) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; el.classList.add('drop-on'); } });
+  el.addEventListener('dragleave', () => el.classList.remove('drop-on'));
+  el.addEventListener('drop', (e) => {
+    el.classList.remove('drop-on');
+    const key = e.dataTransfer.getData(FOLDER_DND);
+    if (!key) return;
+    e.preventDefault();
+    const was = folderOf(key);
+    if ((was && was.id) === (folderId || undefined) || (!was && !folderId)) return;
+    moveToFolder(key, folderId);
+    const f = folderId && S.folders.find((x) => x.id === folderId);
+    toast(f ? `Moved to “${f.name}”` : 'Removed from folder');
+  });
+}
+function folderNameDialog(title, initial, okLabel) {
+  return new Promise((res) => {
+    let done = false;
+    const name = h('input', { class: 'field wide', maxlength: '40', placeholder: 'Folder name', value: initial || '' });
+    const finish = (v) => { if (!done) { done = true; res(v); } close(); };
+    const ok = h('button', { class: 'btn primary', text: okLabel, onclick: () => finish(cleanThemeName(name.value) || null) });
+    name.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); ok.click(); } });
+    const close0 = openDialog(title, [name], [h('button', { class: 'btn', text: 'Cancel', onclick: () => finish(null) }), ok]);
+    const close = () => { close0(); if (!done) { done = true; res(null); } };
+    setTimeout(() => { name.focus(); name.select(); }, 0);
+  });
+}
+async function createFolderDialog(withKey) {
+  if (S.folders.length >= FOLDER_MAX) return toast(`You have ${FOLDER_MAX} folders already`, true);
+  const name = await folderNameDialog('Create folder', 'New folder', 'Create');
+  if (!name) return;
+  const f = { id: newThemeId(), name, open: true, items: [] };
+  S.folders.unshift(f);
+  if (withKey != null) moveToFolder(withKey, f.id); else { saveFolders(); renderSidebar(); }
+  toast(`Created “${name}”`);
+}
+function folderMenu(e, f) {
+  e.stopPropagation();
+  showMenu(e, [
+    menuItem('edit', 'Rename', async () => {
+      const name = await folderNameDialog('Rename folder', f.name, 'Rename');
+      if (name) { f.name = name; saveFolders(); renderSidebar(); }
+    }),
+    menuItem('trash', 'Delete folder', async () => {
+      const n = f.items.length;
+      if (!(await confirmDialog('Delete folder?', `“${f.name}” will be removed. ${n ? `Its ${n} playlist${n === 1 ? '' : 's'} stay in your library; nothing` : 'Nothing'} changes on SoundCloud.`, 'Delete', true))) return;
+      S.folders = S.folders.filter((x) => x.id !== f.id);
+      saveFolders();
+      renderSidebar();
+    }),
+  ]);
 }
 async function loadPlaylists() {
   let items = [];
@@ -2093,7 +2236,7 @@ async function loadPlaylists() {
   } catch {
     try { const d = await api(`/users/${S.me.id}/playlists_without_albums?limit=200`); items = (d && d.collection) || []; } catch { /* none */ }
   }
-  const rated = new Set(Object.values(S.ratedPl).map(Number));
+  const rated = ratingPlIds();
   const seen = new Set();
   S.playlists = items.filter((p) => { const k = plKey(p); if (!k || seen.has(k) || rated.has(Number(p.id))) return false; seen.add(k); return true; });
   // anything in your library that you don't own is a playlist/album you saved
@@ -2121,9 +2264,19 @@ function playlistMenu(e, p) {
   const route = { v: 'playlist', id: plKey(p) };
   const canSave = p.id && p.kind !== 'system-playlist' && !isMine(p) && !isRatingPl(p);
   const saved = S.savedPl.has(Number(p.id));
+  // folders only hold playlists that are in your library (the sidebar)
+  const key = String(plKey(p)), inLib = S.playlists.some((x) => String(plKey(x)) === key), cur = folderOf(key);
+  const folderItems = inLib ? [
+    h('hr'),
+    h('div', { class: 'ctx-label', text: cur ? `In folder “${cur.name}”` : 'Move to folder' }),
+    ...S.folders.filter((f) => f !== cur).map((f) => menuItem('folder', f.name, () => { moveToFolder(key, f.id); toast(`Moved to “${f.name}”`); })),
+    menuItem('plus', 'New folder…', () => createFolderDialog(key)),
+    cur ? menuItem('x', 'Remove from folder', () => { moveToFolder(key, null); toast('Removed from folder'); }) : null,
+  ] : [];
   showMenu(e, [
     menuItem('play', 'Play', () => go(route, true)),
     menuItem('queue', 'Open', () => go(route)),
+    ...folderItems,
     canSave ? h('hr') : null,
     canSave ? menuItem(saved ? 'saved' : 'save', saved ? 'Remove from your library' : 'Save to your library', () => toggleSavePlaylist(p)) : null,
     p.user ? menuItem('user', 'Go to ' + (p.user.username || 'owner'), () => go({ v: 'user', id: p.user.id })) : null,
@@ -2907,7 +3060,15 @@ function wire() {
   $('#search').addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(e.target.value.slice(0, 200)); });
   $('#open-settings').onclick = () => openSettings();
   $('#userchip').onclick = () => { if (S.me) go({ v: 'user', id: S.me.id }); };
-  $('#sb-new').onclick = () => { if (S.me) newPlaylistDialog(); };
+  $('#sb-new').onclick = (e) => {
+    if (!S.me) return;
+    e.stopPropagation();
+    showMenu(e, [
+      menuItem('plus', 'Create playlist', () => newPlaylistDialog()),
+      menuItem('folder', 'Create folder', () => createFolderDialog()),
+    ]);
+  };
+  setupFolderDrop($('#sb-pl-group'), null);
   $('#gate-login').onclick = () => { $('#gate-login').disabled = true; gateStatus('Complete sign-in in the SoundCloud window…'); sendIpc('login'); };
 
   // player

@@ -46,6 +46,8 @@
   <symbol id="i-feed" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 11a9 9 0 0 1 9 9M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1.6" fill="currentColor"/></symbol>
   <symbol id="i-ext" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></symbol>
   <symbol id="i-upload" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 16V4M7 9l5-5 5 5M4 20h16"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path fill="currentColor" d="M3 6.5A2.5 2.5 0 0 1 5.5 4h4.2c.6 0 1.2.25 1.6.7L12.8 6.3h5.7A2.5 2.5 0 0 1 21 8.8v8.7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M9 6l6 6-6 6"/></symbol>
   <symbol id="i-download" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 4v12M7 11l5 5 5-5M4 20h16"/></symbol>
   <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2" fill="currentColor"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
   <symbol id="i-sparkle" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2l1.8 5.6L19.5 9.5l-5.7 1.9L12 17l-1.8-5.6L4.5 9.5l5.7-1.9zM19 15l.9 2.6 2.6.9-2.6.9L19 22l-.9-2.6-2.6-.9 2.6-.9z"/></symbol>
@@ -99,12 +101,12 @@
       <button class="sb-link" data-route="feed"><svg class="ic"><use href="#i-feed"/></svg><span>Your Feed</span></button>
       <button class="sb-link" data-route="search"><svg class="ic"><use href="#i-search"/></svg><span>Search</span></button>
     </nav>
-    <div class="sb-head"><svg class="ic"><use href="#i-lib"/></svg><span>Your Library</span><button class="round ghost sb-new" id="sb-new" title="Create playlist"><svg class="ic"><use href="#i-plus"/></svg></button></div>
+    <div class="sb-head"><svg class="ic"><use href="#i-lib"/></svg><span>Your Library</span><button class="round ghost sb-new" id="sb-new" title="Create playlist or folder"><svg class="ic"><use href="#i-plus"/></svg></button></div>
     <div class="sb-scroll" id="sb-scroll">
       <button class="sb-item" data-route="liked"><div class="sb-art liked-art"><svg class="ic"><use href="#i-heart"/></svg></div><div class="sb-meta"><div class="sb-title">Liked Songs</div><div class="sb-sub" id="liked-count">Playlist</div></div></button>
       <div class="sb-group">Star Ratings</div>
       <div id="sb-rated"></div>
-      <div class="sb-group">Playlists</div>
+      <div class="sb-group" id="sb-pl-group">Playlists</div>
       <div id="sb-playlists"><div class="skeleton-line"></div><div class="skeleton-line"></div><div class="skeleton-line"></div></div>
     </div>
   </aside>

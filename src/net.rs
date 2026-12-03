@@ -47,6 +47,9 @@ struct UserRatings {
     /// Track ids whose playlist sync failed; retried on the next rating action.
     #[serde(default)]
     unsynced: BTreeSet<u64>,
+    /// Duplicate rating playlists whose songs were merged into the real one; ignored from then on.
+    #[serde(default)]
+    retired: BTreeSet<u64>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -564,17 +567,11 @@ impl State {
         self.api_json("PUT", &format!("/playlists/{pid}"), Some(&body)).map(|_| ())
     }
 
-    fn playlist_create(&self, stars: u8, first: u64) -> Result<u64, String> {
-        let title = format!(
-            "{}{} Rated {}/5",
-            "★".repeat(stars as usize),
-            "☆".repeat(5 - stars as usize),
-            stars
-        );
+    fn playlist_create(&self, stars: u8, tracks: &[u64]) -> Result<u64, String> {
         let body = json!({ "playlist": {
-            "title": title,
+            "title": rating_title(stars),
             "sharing": "private",
-            "tracks": [first],
+            "tracks": tracks,
             "description": "Managed automatically by Cloudwave's star ratings.",
             "_resource_type": "playlist"
         }});
@@ -582,25 +579,205 @@ impl State {
         v.get("id").and_then(|i| i.as_u64()).ok_or_else(|| "playlist create failed".into())
     }
 
+    /// The signed-in user's own playlists that carry a rating title, as (stars, playlist id),
+    /// oldest first. Errors if the list can't be read completely, so callers never act on a
+    /// partial view.
+    fn my_rating_playlists(&self, uid: u64) -> Result<Vec<(u8, u64)>, String> {
+        let mut out = Vec::new();
+        let mut next = Some(format!("/users/{uid}/playlists_without_albums?limit=200&linked_partitioning=1"));
+        for _ in 0..10 {
+            let Some(path) = next.take() else { break };
+            let v = self.api_json("GET", &path, None)?;
+            for p in v.get("collection").and_then(|c| c.as_array()).into_iter().flatten() {
+                let owner = p.get("user_id").and_then(|u| u.as_u64()).or_else(|| p.get("user").and_then(|u| u.get("id")).and_then(|i| i.as_u64()));
+                let (Some(id), Some(stars)) = (p.get("id").and_then(|i| i.as_u64()), p.get("title").and_then(|t| t.as_str()).and_then(rating_title_stars)) else { continue };
+                if owner == Some(uid) {
+                    out.push((stars, id));
+                }
+            }
+            next = v
+                .get("next_href")
+                .and_then(|n| n.as_str())
+                .and_then(|n| Url::parse(n).ok())
+                .filter(|u| host_of(u) == "api-v2.soundcloud.com")
+                .map(|u| format!("{}?{}", u.path(), u.query().unwrap_or("")));
+        }
+        if next.is_some() {
+            return Err("too many playlists to check".into());
+        }
+        out.sort_by_key(|&(_, id)| id);
+        Ok(out)
+    }
+
+    /// The playlist to use for `stars` when the remembered one is gone: an existing rating
+    /// playlist on the account (so a hiccup never creates a duplicate), else None.
+    fn find_rating_playlist(&self, ur: &UserRatings, stars: u8) -> Result<Option<u64>, String> {
+        let Some(uid) = self.my_id() else { return Ok(None) };
+        Ok(self.my_rating_playlists(uid)?.into_iter().find(|&(s, id)| s == stars && !ur.retired.contains(&id)).map(|(_, id)| id))
+    }
+
     fn add_to_rating_playlist(&self, ur: &mut UserRatings, stars: u8, tid: u64) -> Result<(), String> {
         let key = stars.to_string();
-        if let Some(&pid) = ur.playlists.get(&key) {
-            match self.playlist_track_ids(pid)? {
+        let mut pid = ur.playlists.get(&key).copied();
+        for _ in 0..2 {
+            let Some(p) = pid else { break };
+            match self.playlist_track_ids(p)? {
                 Some(mut ids) => {
                     if !ids.contains(&tid) {
                         ids.insert(0, tid);
-                        self.playlist_set(pid, &ids)?;
+                        self.playlist_set(p, &ids)?;
                     }
+                    ur.playlists.insert(key, p);
                     return Ok(());
                 }
-                None => {
-                    ur.playlists.remove(&key);
+                // gone (or SoundCloud briefly says so): reuse a rating playlist that exists
+                None => pid = self.find_rating_playlist(ur, stars)?.filter(|&x| x != p),
+            }
+        }
+        ur.playlists.remove(&key);
+        let pid = self.playlist_create(stars, &[tid])?;
+        ur.playlists.insert(key, pid);
+        Ok(())
+    }
+
+    /// Two-way sync between local ratings and the ★ playlists on SoundCloud, which are the
+    /// source of truth for songs added or removed there:
+    ///  - a song in a rating playlist gets that rating here (if it's in several, the highest
+    ///    wins and it's taken out of the others);
+    ///  - a rated song missing from SoundCloud was removed there, so its rating is cleared,
+    ///    unless the last upload of it failed (then it's sent again);
+    ///  - duplicate rating playlists are merged into one and ignored from then on.
+    /// Nothing is changed unless every rating playlist could be read.
+    fn sync_ratings(&self) -> Value {
+        let _g = self.rate_lock.lock().unwrap();
+        let Some(uid) = self.my_id() else { return json!({ "error": "not_logged_in" }) };
+        let mut file = self.load_ratings();
+        let mut ur = file.users.get(&uid.to_string()).cloned().unwrap_or_default();
+
+        // 1. read every rating playlist on the account (all or nothing)
+        let found = match self.my_rating_playlists(uid) {
+            Ok(f) => f,
+            Err(e) => return json!({ "error": e }),
+        };
+        let mut main: BTreeMap<u8, (u64, Vec<u64>)> = BTreeMap::new();
+        let mut extra: BTreeMap<u8, Vec<u64>> = BTreeMap::new();
+        let mut merged: Vec<(u8, u64)> = Vec::new();
+        for stars in 1..=5u8 {
+            let remembered = ur.playlists.get(&stars.to_string()).copied();
+            let mut ids: Vec<u64> = found.iter().filter(|&&(s, id)| s == stars && !ur.retired.contains(&id)).map(|&(_, id)| id).collect();
+            // the remembered playlist first (even if SoundCloud's list hasn't caught up with it
+            // yet, so a fresh playlist is never mistaken for missing), then the oldest
+            if let Some(r) = remembered.filter(|r| !ur.retired.contains(r)) {
+                ids.retain(|&x| x != r);
+                ids.insert(0, r);
+            }
+            for (i, pid) in ids.into_iter().enumerate() {
+                let tracks = match self.playlist_track_ids(pid) {
+                    Ok(Some(t)) => t,
+                    // listed on the account but unreadable right now: a hiccup, try again later
+                    Ok(None) if found.iter().any(|&(_, id)| id == pid) => return json!({ "error": "SoundCloud didn't return a rating playlist; try again" }),
+                    Ok(None) => {
+                        // the remembered playlist was deleted on SoundCloud: keep those ratings
+                        // and put them into a fresh playlist rather than wiping them
+                        if Some(pid) == remembered {
+                            let lost: Vec<u64> = ur.ratings.iter().filter(|&(_, &v)| v == stars).filter_map(|(k, _)| k.parse().ok()).collect();
+                            ur.unsynced.extend(lost);
+                        }
+                        continue;
+                    }
+                    Err(e) => return json!({ "error": e }),
+                };
+                if i == 0 || !main.contains_key(&stars) {
+                    main.insert(stars, (pid, tracks));
+                } else {
+                    let ex = extra.entry(stars).or_default();
+                    for t in tracks {
+                        if !ex.contains(&t) {
+                            ex.push(t);
+                        }
+                    }
+                    merged.push((stars, pid));
                 }
             }
         }
-        let pid = self.playlist_create(stars, tid)?;
-        ur.playlists.insert(key, pid);
-        Ok(())
+
+        // 2. where is each song on SoundCloud?
+        let mut on_sc: BTreeMap<u64, BTreeSet<u8>> = BTreeMap::new();
+        for (&s, (_, t)) in &main {
+            for &id in t {
+                on_sc.entry(id).or_default().insert(s);
+            }
+        }
+        for (&s, t) in &extra {
+            for &id in t {
+                on_sc.entry(id).or_default().insert(s);
+            }
+        }
+
+        // 3. decide each song's rating
+        let local: BTreeMap<u64, u8> = ur.ratings.iter().filter_map(|(k, &v)| k.parse().ok().map(|k| (k, v))).collect();
+        let target = decide_ratings(&local, &on_sc, &ur.unsynced);
+        let (mut added, mut removed, mut changed) = (0, 0, 0);
+        for id in local.keys().chain(target.keys()).collect::<BTreeSet<_>>() {
+            match (local.get(id), target.get(id)) {
+                (None, Some(_)) => added += 1,
+                (Some(_), None) => removed += 1,
+                (Some(a), Some(b)) if a != b => changed += 1,
+                _ => {}
+            }
+        }
+
+        // 4. write each rating playlist that differs (new songs first, existing order kept)
+        let mut warnings: Vec<String> = Vec::new();
+        let mut failed: BTreeSet<u64> = BTreeSet::new();
+        let mut failed_stars: BTreeSet<u8> = BTreeSet::new();
+        for stars in 1..=5u8 {
+            let want: BTreeSet<u64> = target.iter().filter(|&(_, &s)| s == stars).map(|(&id, _)| id).collect();
+            let current = main.get(&stars).map(|(_, t)| t.clone()).unwrap_or_default();
+            let mut list: Vec<u64> = want.iter().filter(|id| !current.contains(id)).copied().collect();
+            list.extend(current.iter().filter(|id| want.contains(id)).copied());
+            let res = match main.get(&stars) {
+                Some(&(pid, _)) if list != current => self.playlist_set(pid, &list).map(|_| Some(pid)),
+                Some(&(pid, _)) => Ok(Some(pid)),
+                None if !list.is_empty() => self.playlist_create(stars, &list).map(Some),
+                None => Ok(None),
+            };
+            match res {
+                Ok(Some(pid)) => {
+                    ur.playlists.insert(stars.to_string(), pid);
+                }
+                Ok(None) => {
+                    ur.playlists.remove(&stars.to_string());
+                }
+                Err(e) => {
+                    warnings.push(format!("Couldn't sync {stars}-star playlist: {e}"));
+                    failed_stars.insert(stars);
+                    failed.extend(want.iter().copied());
+                    failed.extend(current.iter().copied());
+                    failed.extend(extra.get(&stars).into_iter().flatten().copied());
+                }
+            }
+        }
+
+        // 5. save: ratings now match SoundCloud. Songs touched by a failed write keep exactly
+        // their old local state (and stay queued only if they already were), so a failure never
+        // loses a rating or wrongly marks a song for removal; the next sync tries again.
+        ur.ratings = target.iter().map(|(id, s)| (id.to_string(), *s)).collect();
+        for id in &failed {
+            match local.get(id) {
+                Some(&s) => ur.ratings.insert(id.to_string(), s),
+                None => ur.ratings.remove(&id.to_string()),
+            };
+        }
+        ur.unsynced = ur.unsynced.intersection(&failed).copied().collect();
+        let merged_ok: Vec<u64> = merged.iter().filter(|(s, _)| !failed_stars.contains(s)).map(|&(_, id)| id).collect();
+        ur.retired.extend(merged_ok.iter().copied());
+        file.users.insert(uid.to_string(), ur.clone());
+        self.save_ratings(&file);
+        json!({
+            "ok": true, "warnings": warnings, "ratings": ur.ratings, "playlists": ur.playlists,
+            "retired": ur.retired, "merged": merged_ok.len(), "added": added, "removed": removed, "changed": changed
+        })
     }
 
     fn remove_from_rating_playlist(&self, ur: &mut UserRatings, stars: u8, tid: u64) -> Result<(), String> {
@@ -707,6 +884,10 @@ impl State {
             ("GET", "/media") => self.r_media(&req),
             ("GET", "/img") => self.r_img(&req),
             ("GET", "/ratings") => self.r_ratings(),
+            ("POST", "/ratings/sync") => {
+                let v = self.sync_ratings();
+                json_resp(if v.get("error").is_some() { 502 } else { 200 }, &v)
+            }
             ("POST", "/rate") => self.r_rate(req.body()),
             ("POST", "/pl/create") => self.r_pl("create", req.body()),
             ("POST", "/pl/add") => self.r_pl("add", req.body()),
@@ -977,7 +1158,7 @@ impl State {
         let Some(uid) = self.my_id() else { return json_resp(200, &json!({ "ratings": {}, "playlists": {} })) };
         let f = self.load_ratings();
         let ur = f.users.get(&uid.to_string()).cloned().unwrap_or_default();
-        json_resp(200, &json!({ "ratings": ur.ratings, "playlists": ur.playlists }))
+        json_resp(200, &json!({ "ratings": ur.ratings, "playlists": ur.playlists, "retired": ur.retired }))
     }
 
     // ---- user playlists -----------------------------------------------------------------------
@@ -989,7 +1170,7 @@ impl State {
         self.load_ratings()
             .users
             .get(&uid.to_string())
-            .map(|u| u.playlists.values().copied().collect())
+            .map(|u| u.playlists.values().copied().chain(u.retired.iter().copied()).collect())
             .unwrap_or_default()
     }
 
@@ -1266,6 +1447,39 @@ impl State {
     }
 }
 
+/// Each song's rating after a sync. `on_sc` says which ★ playlists a song is in on SoundCloud.
+///  - not yet uploaded (`unsynced`): the local rating stands (it gets sent again);
+///  - in exactly the playlist of its local rating: unchanged;
+///  - in other or several playlists: the highest one (it was added there on SoundCloud);
+///  - in none: removed on SoundCloud, so no rating.
+fn decide_ratings(local: &BTreeMap<u64, u8>, on_sc: &BTreeMap<u64, BTreeSet<u8>>, unsynced: &BTreeSet<u64>) -> BTreeMap<u64, u8> {
+    let mut out = BTreeMap::new();
+    for &id in local.keys().chain(on_sc.keys()).collect::<BTreeSet<_>>() {
+        let here = local.get(&id).copied().unwrap_or(0);
+        let t = match on_sc.get(&id) {
+            _ if unsynced.contains(&id) => here,
+            Some(s) if s.len() == 1 && s.contains(&here) => here,
+            Some(s) => s.iter().next_back().copied().unwrap_or(0),
+            None => 0,
+        };
+        if (1..=5).contains(&t) {
+            out.insert(id, t);
+        }
+    }
+    out
+}
+
+/// "★★★★☆ Rated 4/5" for 4 stars.
+fn rating_title(stars: u8) -> String {
+    let s = stars.clamp(1, 5) as usize;
+    format!("{}{} Rated {}/5", "★".repeat(s), "☆".repeat(5 - s), s)
+}
+
+/// The star count if `title` is exactly a rating-playlist title (stars and number must agree).
+fn rating_title_stars(title: &str) -> Option<u8> {
+    (1..=5u8).find(|&s| title.trim() == rating_title(s))
+}
+
 /// Same rule as the UI's theme ids: 4–16 lowercase letters/digits.
 fn theme_id_ok(id: &str) -> bool {
     (4..=16).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
@@ -1330,6 +1544,41 @@ fn font_type(b: &[u8]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rating_titles() {
+        assert_eq!(rating_title(5), "★★★★★ Rated 5/5");
+        assert_eq!(rating_title(2), "★★☆☆☆ Rated 2/5");
+        for s in 1..=5 {
+            assert_eq!(rating_title_stars(&rating_title(s)), Some(s));
+        }
+        for bad in ["★★★★★ Rated 4/5", "My ★★★★★ Rated 5/5", "Rated 5/5", "★★★★★ rated 5/5", "☆☆☆☆☆ Rated 0/5", ""] {
+            assert_eq!(rating_title_stars(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn sync_decisions() {
+        let local: BTreeMap<u64, u8> = [(1, 5), (2, 5), (3, 4), (4, 3), (5, 2), (6, 1)].into_iter().collect();
+        let sc = |v: &[(u64, &[u8])]| -> BTreeMap<u64, BTreeSet<u8>> { v.iter().map(|(id, s)| (*id, s.iter().copied().collect())).collect() };
+        let on_sc = sc(&[
+            (1, &[5]),    // in sync
+            (3, &[5]),    // moved to ★5 on SoundCloud
+            (4, &[3, 4]), // also added to ★4 there: highest wins
+            (7, &[5]),    // added on SoundCloud only
+            (8, &[2]),    // added there, but unsynced locally as "cleared"
+        ]);
+        // 2: removed on SoundCloud; 5: never uploaded (unsynced) so it stays; 6: removed there
+        let unsynced: BTreeSet<u64> = [5, 8].into_iter().collect();
+        let got = decide_ratings(&local, &on_sc, &unsynced);
+        let want: BTreeMap<u64, u8> = [(1, 5), (3, 5), (4, 4), (5, 2), (7, 5)].into_iter().collect();
+        assert_eq!(got, want);
+        // nothing on SoundCloud and nothing pending: every rating is cleared, nothing invented
+        assert!(decide_ratings(&local, &BTreeMap::new(), &BTreeSet::new()).is_empty());
+        // everything pending: local wins completely
+        let all: BTreeSet<u64> = (1..=8).collect();
+        assert_eq!(decide_ratings(&local, &on_sc, &all), local);
+    }
 
     #[test]
     fn theme_image_inputs_are_validated() {
