@@ -138,17 +138,34 @@ async function hydrate(list) {
   }
   return list.map((t) => (t && t.title ? t : map.get(t && t.id))).filter(isTrack);
 }
+// One key per thing (a track, playlist, mix or person), so repeats can be dropped. SoundCloud's
+// lists often repeat items: a song uploaded and reposted, pages that overlap, "recently played"
+// entries for every session. Items without an id are never treated as repeats.
+function itemKey(x) {
+  if (!x || typeof x !== 'object') return null;
+  if (typeof x.urn === 'string' && x.urn) return x.urn;
+  if (x.id == null) return null;
+  return (x.kind || (x._isPl ? 'playlist' : 'item')) + ':' + x.id;
+}
+function uniqueItems(list, seen = new Set()) {
+  return list.filter((x) => { const k = itemKey(x); if (k === null) return true; if (seen.has(k)) return false; seen.add(k); return true; });
+}
 function pager(first, extract) {
   let next = first, done = false, busy = false;
+  const seen = new Set(); // across pages, so infinite scroll never shows the same item twice
   return async () => {
     if (done || busy || !next) return null;
     busy = true;
     try {
-      const d = await api(next);
-      const raw = (d && d.collection) || [];
-      const nh = d && d.next_href ? pathOf(d.next_href) : null;
-      if (!nh || !raw.length) done = true; else next = nh;
-      return extract(d);
+      // a page made only of repeats would look like the end of the list, so read on (a little)
+      for (let tries = 0; ; tries++) {
+        const d = await api(next);
+        const raw = (d && d.collection) || [];
+        const nh = d && d.next_href ? pathOf(d.next_href) : null;
+        if (!nh || !raw.length) done = true; else next = nh;
+        const items = uniqueItems(extract(d) || [], seen);
+        if (items.length || done || tries >= 3) return items;
+      }
     } finally { busy = false; }
   };
 }
@@ -1746,8 +1763,7 @@ const VIEWS = {
     const ctxHome = (name) => ({ name, route: { v: 'home' } });
 
     api('/me/play-history/tracks?limit=30').then((d) => {
-      const seen = new Set();
-      const ts = ((d && d.collection) || []).map((x) => x.track).filter((t) => isTrack(t) && !seen.has(t.id) && seen.add(t.id));
+      const ts = uniqueItems(((d && d.collection) || []).map((x) => x.track).filter(isTrack));
       fill(sRecent, ts.length ? shelf('Recently Played', ts, (t) => trackCard(t, ts, ctxHome('Recently Played'))) : null);
     }).catch(() => fill(sRecent, null));
 
@@ -1756,10 +1772,13 @@ const VIEWS = {
     api('/mixed-selections?limit=20').then((d) => {
       const sels = ((d && d.collection) || []).filter((s) => s && s.items && Array.isArray(s.items.collection) && s.items.collection.length);
       const frag = sels.map((s) => {
-        const items = s.items.collection.filter((x) => x && (x.kind === 'track' ? isTrack(x) : true));
+        // SoundCloud repeats entries here (one per listening session), so keep each only once
+        const items = uniqueItems(s.items.collection.filter((x) => x && (x.kind === 'track' ? isTrack(x) : true)));
         const tracks = items.filter((x) => x.kind === 'track');
-        const name = s.title || s.short_title || 'For you';
-        return shelf(name, items, (x) => anyCard(x, tracks, ctxHome(name)), s.description || '');
+        let name = s.title || s.short_title || 'For you', sub = s.description || '';
+        // our own "Recently Played" shelf already shows songs; SoundCloud's has mixes & playlists
+        if (/^recently played$/i.test(name.trim())) { name = 'Jump back in'; sub = sub || 'Mixes, playlists and profiles you played recently'; }
+        return shelf(name, items, (x) => anyCard(x, tracks, ctxHome(name)), sub);
       });
       fill(sMixed, frag.length ? h('div', null, ...frag) : null);
     }).catch(() => fill(sMixed, null));
@@ -1775,7 +1794,7 @@ const VIEWS = {
     }).catch(() => fill(sLikes, null));
 
     api('/stream?limit=30').then((d) => {
-      const ts = ((d && d.collection) || []).filter((x) => x.track).map((x) => Object.assign(x.track, { _added: x.created_at, _repost: x.type === 'track-repost' && x.user ? x.user.username : null })).filter(isTrack).slice(0, 16);
+      const ts = uniqueItems(((d && d.collection) || []).filter((x) => x.track).map((x) => Object.assign(x.track, { _added: x.created_at, _repost: x.type === 'track-repost' && x.user ? x.user.username : null })).filter(isTrack)).slice(0, 16);
       fill(sFeed, ts.length ? shelf('Fresh from your feed', ts, (t) => trackCard(t, ts, { name: 'Your feed', route: { v: 'feed' } }), 'New uploads and reposts from people you follow', () => go({ v: 'feed' })) : null);
     }).catch(() => fill(sFeed, null));
   },
