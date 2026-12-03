@@ -99,6 +99,9 @@ cargo build --release
 
 The app is written to `target\release\cloudwave.exe`.
 
+Releases are built by [GitHub Actions](.github/workflows/release.yml) from the tagged commit, so every
+`Cloudwave.exe` on the Releases page can be traced back to the exact source it came from.
+
 <details>
 <summary><b>Project layout</b></summary>
 
@@ -110,6 +113,8 @@ The app is written to `target\release\cloudwave.exe`.
 | `src/dpapi.rs` | Encrypts the saved session with Windows DPAPI |
 | `ui/` | The interface: plain HTML, CSS and JS, no framework |
 | `assets/` | Icon, banner and theme artwork |
+| `release-notes/` | Notes shown on each GitHub release |
+| `.github/workflows/` | Builds, tests and publishes releases |
 
 </details>
 

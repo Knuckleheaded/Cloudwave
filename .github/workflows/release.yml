@@ -1,0 +1,143 @@
+# Builds Cloudwave.exe on GitHub's Windows machines.
+#
+#  - Run it by hand (Actions → Build → Run workflow): builds and tests, and keeps the exe as a
+#    downloadable "artifact" for 30 days. Nothing is published.
+#  - Push a tag like v1.2.0: also publishes (or updates) the GitHub release for that tag with the
+#    exe attached. The tag must match the version in Cargo.toml.
+#
+# Code signing (SignPath): switched off until the repository variable SIGNPATH_ORGANIZATION_ID is
+# set (Settings → Secrets and variables → Actions → Variables), together with the secret
+# SIGNPATH_API_TOKEN. Then every build is signed before it is published.
+name: Build
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# Read-only by default; only the publish step below gets write access.
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write # create the release (only used on tag pushes)
+      actions: read   # lets SignPath read the build artifact
+    env:
+      CARGO_TERM_COLOR: always
+      TAG: ${{ github.ref_name }}
+      IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (stable, MSVC)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - name: Cache Cargo downloads and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Check the tag matches Cargo.toml
+        if: env.IS_TAG == 'true'
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ("v$version" -ne $env:TAG) { throw "Tag $env:TAG doesn't match Cargo.toml version $version" }
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Collect the exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target/release/cloudwave.exe out/Cloudwave.exe
+          (Get-Item out/Cloudwave.exe).VersionInfo | Format-List FileVersion, ProductVersion
+
+      - name: Upload the unsigned exe
+        id: unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cloudwave-unsigned
+          path: out/Cloudwave.exe
+          retention-days: 30
+          if-no-files-found: error
+
+      # ---- Code signing (runs only once SignPath is set up) -----------------------------------
+      - name: Sign with SignPath
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'Cloudwave' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - name: Use the signed exe
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        shell: pwsh
+        run: |
+          Copy-Item signed/Cloudwave.exe out/Cloudwave.exe -Force
+          $sig = Get-AuthenticodeSignature out/Cloudwave.exe
+          if ($sig.Status -ne 'Valid') { throw "Signature check failed: $($sig.Status) $($sig.StatusMessage)" }
+          "Signed by: $($sig.SignerCertificate.Subject)"
+
+      - name: Fingerprint
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash out/Cloudwave.exe -Algorithm SHA256).Hash
+          "SHA-256: $hash"
+          "HASH=$hash" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Upload the final exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cloudwave
+          path: out/Cloudwave.exe
+          retention-days: 30
+          if-no-files-found: error
+
+      # ---- Publish (tag pushes only) ----------------------------------------------------------
+      - name: Publish the GitHub release
+        if: env.IS_TAG == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $notes = "release-notes/$env:TAG.md"
+          $body = if (Test-Path $notes) { Get-Content $notes -Raw } else { "Cloudwave $env:TAG" }
+          $body = $body.TrimEnd() + "`n`nSHA-256: ``$env:HASH```n`n<sub>Built by GitHub Actions from commit $env:GITHUB_SHA.</sub>`n"
+          Set-Content -Path notes.md -Value $body -Encoding utf8
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG out/Cloudwave.exe --clobber --repo $env:GITHUB_REPOSITORY
+            gh release edit $env:TAG --notes-file notes.md --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $env:TAG out/Cloudwave.exe --title "Cloudwave $env:TAG" --notes-file notes.md --verify-tag --repo $env:GITHUB_REPOSITORY
+          }
+          if ($LASTEXITCODE -ne 0) { throw "publishing failed" }
