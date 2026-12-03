@@ -1,0 +1,16 @@
+# build output
+/target/
+/dist/
+*.pdb
+
+# editor / OS clutter
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+
+# never commit runtime data (it lives in %APPDATA%\Cloudwave, but just in case)
+session.bin
+ratings.json
+ui.log
+client_id

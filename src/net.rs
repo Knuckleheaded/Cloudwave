@@ -1,0 +1,1189 @@
+//! Backend for the UI: serves embedded assets and proxies SoundCloud traffic.
+//!
+//! Security model
+//! - The OAuth token lives only in Rust memory and in a DPAPI-encrypted file; UI JavaScript never sees it.
+//! - The UI can only reach `api-v2.soundcloud.com` through `/api`; write methods are limited to an allowlist
+//!   (likes / follows). Playlist writes happen only inside the rating logic here.
+//! - Media / image proxying only accepts https URLs on SoundCloud CDN hosts.
+//! - Every response carries `nosniff`; the page gets a strict CSP (no remote or inline scripts).
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use url::Url;
+use wry::http::{Request, Response};
+
+type Resp = Response<Cow<'static, [u8]>>;
+
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 Edg/142.0.0.0";
+const API: &str = "https://api-v2.soundcloud.com";
+const APP_ORIGIN: &str = "https://app.localhost";
+
+const INDEX_HTML: &str = include_str!("../ui/index.html");
+const APP_CSS: &str = include_str!("../ui/app.css");
+const APP_JS: &str = include_str!("../ui/app.js");
+
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; \
+object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir())
+        .join("Cloudwave")
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct UserRatings {
+    #[serde(default)]
+    ratings: BTreeMap<String, u8>,
+    #[serde(default)]
+    playlists: BTreeMap<String, u64>,
+    /// Track ids whose playlist sync failed; retried on the next rating action.
+    #[serde(default)]
+    unsynced: BTreeSet<u64>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct RatingsFile {
+    #[serde(default)]
+    users: BTreeMap<String, UserRatings>,
+}
+
+struct ImgCache {
+    map: HashMap<String, (String, Arc<Vec<u8>>)>,
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+pub struct State {
+    agent: ureq::Agent,
+    token: RwLock<Option<String>>,
+    client_id: RwLock<Option<String>>,
+    me: RwLock<Option<Value>>,
+    dir: PathBuf,
+    init: Mutex<bool>,
+    cid_lock: Mutex<()>,
+    rate_lock: Mutex<()>,
+    img: Mutex<ImgCache>,
+    bridge: std::sync::OnceLock<Bridge>,
+}
+
+/// Sends one account-changing request (method, full api-v2 URL, Authorization value, JSON body)
+/// from a real soundcloud.com page and returns (status, body). Installed by main.rs.
+pub type Bridge = Box<dyn Fn(&str, &str, &str, Option<String>) -> Result<(u16, Vec<u8>), String> + Send + Sync>;
+
+// ---------------------------------------------------------------------------------------------
+// helpers
+
+fn resp(status: u16, ctype: &str, body: impl Into<Cow<'static, [u8]>>) -> Resp {
+    Response::builder()
+        .status(status)
+        .header("Content-Type", ctype)
+        .header("Cache-Control", "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Referrer-Policy", "no-referrer")
+        .body(body.into())
+        .unwrap()
+}
+
+fn json_resp(status: u16, v: &Value) -> Resp {
+    resp(status, "application/json; charset=utf-8", serde_json::to_vec(v).unwrap_or_default())
+}
+
+fn err(status: u16, msg: &str) -> Resp {
+    json_resp(status, &json!({ "error": msg }))
+}
+
+fn query_param(req: &Request<Vec<u8>>, key: &str) -> Option<String> {
+    let q = req.uri().query()?;
+    url::form_urlencoded::parse(q.as_bytes())
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+}
+
+fn host_of(u: &Url) -> String {
+    u.host_str().unwrap_or("").to_ascii_lowercase()
+}
+
+/// SoundCloud audio CDN hosts.
+fn media_host_ok(u: &Url) -> bool {
+    let h = host_of(u);
+    u.scheme() == "https"
+        && u.port().is_none()
+        && (h.ends_with(".sndcdn.com") || h.ends_with(".soundcloud.cloud"))
+}
+
+/// SoundCloud image CDN hosts.
+/// Playlist title: trimmed, 1–100 chars, no control characters.
+fn clean_title(s: &str) -> Option<String> {
+    let t: String = s.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string();
+    (!t.is_empty() && t.chars().count() <= 100).then_some(t)
+}
+
+/// Image type from magic bytes (never from the server's header), limited to formats WebView2 decodes.
+fn sniff_image(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if b.len() > 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if b.len() > 12 && &b[4..8] == b"ftyp" && (&b[8..12] == b"avif" || &b[8..12] == b"avis") {
+        Some("image/avif")
+    } else {
+        None
+    }
+}
+
+fn image_host_ok(u: &Url) -> bool {
+    u.scheme() == "https" && u.port().is_none() && host_of(u).ends_with(".sndcdn.com")
+}
+
+fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)
+}
+
+fn token_chars_ok(t: &str) -> bool {
+    (8..=4096).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+/// Normalises a credential to a complete `Authorization` header value. Accepts what SoundCloud's
+/// own web app sends (`OAuth <token>` or `Bearer <jwt>`) or a bare legacy token (→ `OAuth`).
+/// Anything else (spaces, control chars, other schemes) is rejected so it can't inject headers.
+pub fn normalize_auth(s: &str) -> Option<String> {
+    let s = s.trim();
+    let (scheme, tok) = match s.split_once(' ') {
+        Some((a, b)) if a.eq_ignore_ascii_case("oauth") => ("OAuth", b.trim()),
+        Some((a, b)) if a.eq_ignore_ascii_case("bearer") => ("Bearer", b.trim()),
+        Some(_) => return None,
+        None => ("OAuth", s),
+    };
+    token_chars_ok(tok).then(|| format!("{scheme} {tok}"))
+}
+
+pub fn client_id_looks_valid(c: &str) -> bool {
+    c.len() == 32 && c.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn find_client_id(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut from = 0;
+    while let Some(i) = s[from..].find("client_id") {
+        let mut j = from + i + 9;
+        while j < b.len() && matches!(b[j], b':' | b'=' | b'"' | b'\'' | b' ') {
+            j += 1;
+        }
+        let k = j + b[j..].iter().take_while(|c| c.is_ascii_alphanumeric()).count();
+        if k - j == 32 {
+            return Some(s[j..k].to_string());
+        }
+        from = from + i + 9;
+    }
+    None
+}
+
+/// The UI may only perform these write operations (everything else is read-only).
+fn ui_write_allowed(method: &str, path: &str, my_id: Option<u64>) -> bool {
+    let p = path.split('?').next().unwrap_or("");
+    let seg: Vec<&str> = p.trim_matches('/').split('/').collect();
+    let num = |s: &str| !s.is_empty() && s.len() < 24 && s.bytes().all(|b| b.is_ascii_digit());
+    let mine = |s: &str| my_id.map(|id| id.to_string() == s).unwrap_or(false);
+    match (method, seg.as_slice()) {
+        ("PUT" | "DELETE", ["users", u, "track_likes", t]) => mine(u) && num(t),
+        ("PUT" | "DELETE", ["users", u, "playlist_likes", t]) => mine(u) && num(t),
+        ("POST" | "DELETE", ["me", "followings", u]) => num(u),
+        _ => false,
+    }
+}
+
+fn path_ok(p: &str) -> bool {
+    p.starts_with('/')
+        && !p.starts_with("//")
+        && p.len() < 4096
+        && !p.contains('\\')
+        && !p.contains('#')
+        && !p.split('?').next().unwrap_or("").contains("..")
+        && p.bytes().all(|b| (0x21..0x7f).contains(&b))
+}
+
+// ---------------------------------------------------------------------------------------------
+
+impl State {
+    pub fn new(dir: PathBuf) -> Self {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(45)))
+            .timeout_connect(Some(Duration::from_secs(12)))
+            .http_status_as_error(false)
+            .user_agent(UA)
+            .max_redirects(4)
+            .build()
+            .into();
+        State {
+            agent,
+            token: RwLock::new(None),
+            client_id: RwLock::new(None),
+            me: RwLock::new(None),
+            dir,
+            init: Mutex::new(false),
+            cid_lock: Mutex::new(()),
+            rate_lock: Mutex::new(()),
+            img: Mutex::new(ImgCache { map: HashMap::new(), order: VecDeque::new(), bytes: 0 }),
+            bridge: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub fn set_bridge(&self, b: Bridge) {
+        let _ = self.bridge.set(b);
+    }
+
+    fn my_id(&self) -> Option<u64> {
+        self.me.read().unwrap().as_ref().and_then(|m| m.get("id")).and_then(|v| v.as_u64())
+    }
+
+    // ---- plain fetches ------------------------------------------------------------------------
+
+    fn get_bytes(&self, url: &str, limit: u64) -> Result<(u16, String, Vec<u8>), String> {
+        let mut r = self
+            .agent
+            .get(url)
+            .header("Accept", "*/*")
+            .call()
+            .map_err(|e| format!("network error: {e}"))?;
+        let status = r.status().as_u16();
+        let ct = r
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = r
+            .body_mut()
+            .with_config()
+            .limit(limit)
+            .read_to_vec()
+            .map_err(|e| format!("read error: {e}"))?;
+        Ok((status, ct, body))
+    }
+
+    fn get_text(&self, url: &str, limit: u64) -> Result<String, String> {
+        let (s, _, b) = self.get_bytes(url, limit)?;
+        if s != 200 {
+            return Err(format!("HTTP {s}"));
+        }
+        String::from_utf8(b).map_err(|_| "invalid utf-8".to_string())
+    }
+
+    // ---- client id ----------------------------------------------------------------------------
+
+    pub fn set_client_id(&self, cid: &str) {
+        if client_id_looks_valid(cid) {
+            *self.client_id.write().unwrap() = Some(cid.to_string());
+            let _ = write_atomic(&self.dir.join("client_id"), cid.as_bytes());
+        }
+    }
+
+    fn client_id(&self, force: bool) -> Result<String, String> {
+        if !force {
+            if let Some(c) = self.client_id.read().unwrap().clone() {
+                return Ok(c);
+            }
+        }
+        let _g = self.cid_lock.lock().unwrap();
+        if !force {
+            if let Some(c) = self.client_id.read().unwrap().clone() {
+                return Ok(c);
+            }
+            if let Ok(s) = std::fs::read_to_string(self.dir.join("client_id")) {
+                let s = s.trim();
+                if client_id_looks_valid(s) {
+                    *self.client_id.write().unwrap() = Some(s.to_string());
+                    return Ok(s.to_string());
+                }
+            }
+        }
+        let html = self.get_text("https://soundcloud.com/", 4 << 20)?;
+        let mut scripts: Vec<String> = Vec::new();
+        let mut rest = html.as_str();
+        while let Some(i) = rest.find("https://a-v2.sndcdn.com/assets/") {
+            let s = &rest[i..];
+            let end = s.find(|c| c == '"' || c == '\'' || c == ' ' || c == '>').unwrap_or(s.len());
+            let u = &s[..end];
+            if u.ends_with(".js") && !scripts.iter().any(|x| x == u) {
+                scripts.push(u.to_string());
+            }
+            rest = &s[end..];
+        }
+        for u in scripts.iter().rev().take(16) {
+            if let Ok(js) = self.get_text(u, 24 << 20) {
+                if let Some(id) = find_client_id(&js) {
+                    drop(_g);
+                    self.set_client_id(&id);
+                    return Ok(id);
+                }
+            }
+        }
+        Err("Could not obtain a SoundCloud client id (try signing in again).".into())
+    }
+
+    // ---- authenticated API --------------------------------------------------------------------
+
+    /// Calls api-v2 with the user's token. `pq` is a path + optional query (validated by callers).
+    fn api_call(&self, method: &str, pq: &str, body: Option<&Value>) -> Result<(u16, Vec<u8>), String> {
+        if !path_ok(pq) {
+            return Err("bad path".into());
+        }
+        // stored already normalised as a full header value, e.g. "OAuth 2-…" or "Bearer eyJ…"
+        let auth = self.token.read().unwrap().clone().ok_or("not_logged_in")?;
+        let payload = body.map(|b| serde_json::to_vec(b).unwrap_or_default());
+        for attempt in 0..2 {
+            let cid = self.client_id(attempt == 1)?;
+            let mut u = Url::parse(API).unwrap().join(pq).map_err(|_| "bad path")?;
+            if host_of(&u) != "api-v2.soundcloud.com" || u.scheme() != "https" {
+                return Err("bad host".into());
+            }
+            let pairs: Vec<(String, String)> = u
+                .query_pairs()
+                .filter(|(k, _)| k != "client_id")
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            u.query_pairs_mut().clear().extend_pairs(pairs).append_pair("client_id", &cid);
+
+            // Changes go through the soundcloud.com bridge page: SoundCloud's bot protection
+            // rejects them from anything that isn't a real browser, and may ask the user to solve
+            // a security check there.
+            if method != "GET" {
+                if let Some(bridge) = self.bridge.get() {
+                    let body = payload.as_ref().map(|p| String::from_utf8_lossy(p).into_owned());
+                    let (status, bytes) = bridge(method, u.as_str(), &auth, body)?;
+                    if status == 401 && attempt == 0 {
+                        continue;
+                    }
+                    return Ok((status, bytes));
+                }
+            }
+
+            macro_rules! hdrs {
+                ($b:expr) => {
+                    $b.header("Authorization", &auth)
+                        .header("Accept", "application/json, text/javascript, */*; q=0.01")
+                        .header("Origin", "https://soundcloud.com")
+                        .header("Referer", "https://soundcloud.com/")
+                };
+            }
+            let data = payload.clone().unwrap_or_default();
+            let res = match method {
+                "GET" => hdrs!(self.agent.get(u.as_str())).call(),
+                "DELETE" => hdrs!(self.agent.delete(u.as_str())).call(),
+                "POST" => hdrs!(self.agent.post(u.as_str()))
+                    .header("Content-Type", "application/json")
+                    .send(data.as_slice()),
+                "PUT" => hdrs!(self.agent.put(u.as_str()))
+                    .header("Content-Type", "application/json")
+                    .send(data.as_slice()),
+                _ => return Err("method not allowed".into()),
+            };
+            let mut r = res.map_err(|e| format!("network error: {e}"))?;
+            let status = r.status().as_u16();
+            if (status == 401 || status == 403) && attempt == 0 {
+                // client ids rotate; refresh once and retry
+                continue;
+            }
+            let bytes = r
+                .body_mut()
+                .with_config()
+                .limit(32 << 20)
+                .read_to_vec()
+                .map_err(|e| format!("read error: {e}"))?;
+            return Ok((status, bytes));
+        }
+        Err("unauthorized".into())
+    }
+
+    /// Turns a failed API response into a readable reason, and records it in ui.log
+    /// (path without query string, status and a short body excerpt; never the credential).
+    fn api_failure(&self, method: &str, pq: &str, status: u16, body: &[u8]) -> String {
+        let text = String::from_utf8_lossy(&body[..body.len().min(4096)]);
+        let reason = if text.contains("captcha-delivery") || text.to_ascii_lowercase().contains("datadome") {
+            "SoundCloud's bot protection blocked the request".to_string()
+        } else {
+            serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/errors/0/error_message")
+                        .or_else(|| v.pointer("/errors/0/message"))
+                        .or_else(|| v.get("error_message"))
+                        .or_else(|| v.get("message"))
+                        .or_else(|| v.get("error"))
+                        .and_then(|m| m.as_str())
+                        .map(|m| m.chars().take(160).collect::<String>())
+                })
+                .unwrap_or_default()
+        };
+        let path = pq.split('?').next().unwrap_or("");
+        let excerpt: String = text.chars().take(300).collect();
+        append_log(&self.dir, &format!("api {method} {path} -> HTTP {status}: {excerpt}"));
+        if reason.is_empty() {
+            format!("SoundCloud returned HTTP {status}")
+        } else {
+            format!("SoundCloud returned HTTP {status} ({reason})")
+        }
+    }
+
+    fn api_json(&self, method: &str, pq: &str, body: Option<&Value>) -> Result<Value, String> {
+        let (s, b) = self.api_call(method, pq, body)?;
+        if !(200..300).contains(&s) {
+            return Err(self.api_failure(method, pq, s, &b));
+        }
+        if b.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&b).map_err(|_| "invalid JSON from SoundCloud".to_string())
+    }
+
+    // ---- session ------------------------------------------------------------------------------
+
+    fn session_file(&self) -> PathBuf {
+        self.dir.join("session.bin")
+    }
+
+    fn load_token(&self) {
+        if let Ok(enc) = std::fs::read(self.session_file()) {
+            if let Some(raw) = crate::dpapi::unprotect(&enc) {
+                if let Ok(t) = String::from_utf8(raw) {
+                    if let Some(a) = normalize_auth(&t) {
+                        *self.token.write().unwrap() = Some(a);
+                    }
+                }
+            }
+        }
+    }
+
+    fn ensure_ready(&self) {
+        let mut done = self.init.lock().unwrap();
+        if !*done {
+            self.load_token();
+            *done = true;
+        }
+        if self.token.read().unwrap().is_some() && self.me.read().unwrap().is_none() {
+            match self.api_call("GET", "/me", None) {
+                Ok((200, b)) => {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&b) {
+                        *self.me.write().unwrap() = Some(v);
+                    }
+                }
+                Ok((401, _)) => {
+                    *self.token.write().unwrap() = None;
+                    let _ = std::fs::remove_file(self.session_file());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn complete_login(&self, token: &str) -> Result<(), String> {
+        let Some(token) = normalize_auth(token) else {
+            return Err("invalid token".into());
+        };
+        let token = token.as_str();
+        let prev = self.token.write().unwrap().replace(token.to_string());
+        match self.api_json("GET", "/me", None) {
+            Ok(me) if me.get("id").is_some() => {
+                *self.me.write().unwrap() = Some(me);
+                if let Some(enc) = crate::dpapi::protect(token.as_bytes()) {
+                    let _ = write_atomic(&self.session_file(), &enc);
+                }
+                *self.init.lock().unwrap() = true;
+                Ok(())
+            }
+            Ok(_) => {
+                *self.token.write().unwrap() = prev;
+                Err("unexpected /me response".into())
+            }
+            Err(e) => {
+                *self.token.write().unwrap() = prev;
+                Err(e)
+            }
+        }
+    }
+
+    pub fn logout(&self) {
+        *self.token.write().unwrap() = None;
+        *self.me.write().unwrap() = None;
+        let _ = std::fs::remove_file(self.session_file());
+        let _ = std::fs::write(self.dir.join("purge_login"), b"1");
+    }
+
+    // ---- ratings ------------------------------------------------------------------------------
+
+    fn ratings_path(&self) -> PathBuf {
+        self.dir.join("ratings.json")
+    }
+
+    fn load_ratings(&self) -> RatingsFile {
+        std::fs::read(self.ratings_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_ratings(&self, f: &RatingsFile) {
+        if let Ok(b) = serde_json::to_vec_pretty(f) {
+            let _ = write_atomic(&self.ratings_path(), &b);
+        }
+    }
+
+    fn playlist_track_ids(&self, pid: u64) -> Result<Option<Vec<u64>>, String> {
+        let (s, b) = self.api_call("GET", &format!("/playlists/{pid}"), None)?;
+        if s == 404 {
+            return Ok(None);
+        }
+        if s != 200 {
+            return Err(self.api_failure("GET", &format!("/playlists/{pid}"), s, &b));
+        }
+        let v: Value = serde_json::from_slice(&b).map_err(|_| "invalid JSON")?;
+        let ids = v
+            .get("tracks")
+            .and_then(|t| t.as_array())
+            .map(|a| a.iter().filter_map(|t| t.get("id").and_then(|i| i.as_u64())).collect())
+            .unwrap_or_default();
+        Ok(Some(ids))
+    }
+
+    fn playlist_set(&self, pid: u64, ids: &[u64]) -> Result<(), String> {
+        let body = json!({ "playlist": { "tracks": ids, "sharing": "private" } });
+        self.api_json("PUT", &format!("/playlists/{pid}"), Some(&body)).map(|_| ())
+    }
+
+    fn playlist_create(&self, stars: u8, first: u64) -> Result<u64, String> {
+        let title = format!(
+            "{}{} Rated {}/5",
+            "★".repeat(stars as usize),
+            "☆".repeat(5 - stars as usize),
+            stars
+        );
+        let body = json!({ "playlist": {
+            "title": title,
+            "sharing": "private",
+            "tracks": [first],
+            "description": "Managed automatically by Cloudwave's star ratings.",
+            "_resource_type": "playlist"
+        }});
+        let v = self.api_json("POST", "/playlists", Some(&body))?;
+        v.get("id").and_then(|i| i.as_u64()).ok_or_else(|| "playlist create failed".into())
+    }
+
+    fn add_to_rating_playlist(&self, ur: &mut UserRatings, stars: u8, tid: u64) -> Result<(), String> {
+        let key = stars.to_string();
+        if let Some(&pid) = ur.playlists.get(&key) {
+            match self.playlist_track_ids(pid)? {
+                Some(mut ids) => {
+                    if !ids.contains(&tid) {
+                        ids.insert(0, tid);
+                        self.playlist_set(pid, &ids)?;
+                    }
+                    return Ok(());
+                }
+                None => {
+                    ur.playlists.remove(&key);
+                }
+            }
+        }
+        let pid = self.playlist_create(stars, tid)?;
+        ur.playlists.insert(key, pid);
+        Ok(())
+    }
+
+    fn remove_from_rating_playlist(&self, ur: &mut UserRatings, stars: u8, tid: u64) -> Result<(), String> {
+        let key = stars.to_string();
+        if let Some(&pid) = ur.playlists.get(&key) {
+            match self.playlist_track_ids(pid)? {
+                Some(ids) => {
+                    if ids.contains(&tid) {
+                        let ids: Vec<u64> = ids.into_iter().filter(|&x| x != tid).collect();
+                        self.playlist_set(pid, &ids)?;
+                    }
+                }
+                None => {
+                    ur.playlists.remove(&key);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn rate(&self, tid: u64, stars: u8) -> Value {
+        let _g = self.rate_lock.lock().unwrap();
+        let Some(uid) = self.my_id() else { return json!({ "error": "not_logged_in" }) };
+        let mut file = self.load_ratings();
+        let mut ur = file.users.get(&uid.to_string()).cloned().unwrap_or_default();
+        let key = tid.to_string();
+        let old = ur.ratings.get(&key).copied().unwrap_or(0);
+        if stars == 0 {
+            ur.ratings.remove(&key);
+        } else {
+            ur.ratings.insert(key, stars);
+        }
+        let mut warnings: Vec<String> = Vec::new();
+        // Same rating again = "retry sync" (add is idempotent); a change moves it between playlists.
+        if old != stars || ur.unsynced.contains(&tid) {
+            let mut ok = true;
+            if old != stars && (1..=5).contains(&old) {
+                if let Err(e) = self.remove_from_rating_playlist(&mut ur, old, tid) {
+                    ok = false;
+                    warnings.push(format!("Couldn't remove from {old}-star playlist: {e}"));
+                }
+            }
+            if (1..=5).contains(&stars) {
+                if let Err(e) = self.add_to_rating_playlist(&mut ur, stars, tid) {
+                    ok = false;
+                    warnings.push(format!("Couldn't sync {stars}-star playlist: {e}"));
+                }
+            }
+            if ok {
+                ur.unsynced.remove(&tid);
+            } else {
+                ur.unsynced.insert(tid);
+            }
+            // SoundCloud is accepting writes again: catch up on earlier failures (bounded per call).
+            if ok {
+                let pending: Vec<u64> = ur.unsynced.iter().copied().take(10).collect();
+                for p in pending {
+                    let r = ur.ratings.get(&p.to_string()).copied().unwrap_or(0);
+                    let res = if (1..=5).contains(&r) { self.add_to_rating_playlist(&mut ur, r, p) } else { Ok(()) };
+                    match res {
+                        Ok(()) => {
+                            ur.unsynced.remove(&p);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        file.users.insert(uid.to_string(), ur.clone());
+        self.save_ratings(&file);
+        json!({ "ok": true, "stars": stars, "warnings": warnings, "ratings": ur.ratings, "playlists": ur.playlists })
+    }
+
+    // ---- request router -----------------------------------------------------------------------
+
+    pub fn handle(&self, req: Request<Vec<u8>>) -> Resp {
+        let method = req.method().as_str().to_string();
+        let path = req.uri().path().to_string();
+
+        // Only our own page may issue state-changing requests (the protocol is only registered on
+        // the main webview, so a missing Origin can only come from it).
+        if method != "GET" {
+            if let Some(origin) = req.headers().get("origin").and_then(|v| v.to_str().ok()) {
+                if origin != APP_ORIGIN {
+                    return err(403, "forbidden origin");
+                }
+            }
+        }
+
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/") | ("GET", "/index.html") => Response::builder()
+                .status(200)
+                .header("Content-Type", "text/html; charset=utf-8")
+                .header("Content-Security-Policy", CSP)
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Cache-Control", "no-store")
+                .body(Cow::Borrowed(INDEX_HTML.as_bytes()))
+                .unwrap(),
+            ("GET", "/app.css") => resp(200, "text/css; charset=utf-8", APP_CSS.as_bytes()),
+            ("GET", "/app.js") => resp(200, "text/javascript; charset=utf-8", APP_JS.as_bytes()),
+            ("GET", "/session") => self.r_session(),
+            ("POST", "/api") => self.r_api(req.body()),
+            ("POST", "/resolve") => self.r_resolve(req.body()),
+            ("GET", "/media") => self.r_media(&req),
+            ("GET", "/img") => self.r_img(&req),
+            ("GET", "/ratings") => self.r_ratings(),
+            ("POST", "/rate") => self.r_rate(req.body()),
+            ("POST", "/pl/create") => self.r_pl("create", req.body()),
+            ("POST", "/pl/add") => self.r_pl("add", req.body()),
+            ("POST", "/pl/remove") => self.r_pl("remove", req.body()),
+            ("POST", "/pl/update") => self.r_pl("update", req.body()),
+            ("POST", "/pl/delete") => self.r_pl("delete", req.body()),
+            ("POST", "/logout") => {
+                self.logout();
+                json_resp(200, &json!({ "ok": true }))
+            }
+            ("POST", "/log") => {
+                append_log(&self.dir, &String::from_utf8_lossy(&req.body()[..req.body().len().min(2000)]));
+                json_resp(200, &json!({ "ok": true }))
+            }
+            ("GET", "/userfont") => self.r_font_get(),
+            ("POST", "/font") => self.r_font_put(req.body()),
+            ("DELETE", "/font") => {
+                let _ = std::fs::remove_file(self.dir.join("userfont.bin"));
+                json_resp(200, &json!({ "ok": true }))
+            }
+            _ => err(404, "not found"),
+        }
+    }
+
+    fn r_session(&self) -> Resp {
+        self.ensure_ready();
+        let me = self.me.read().unwrap().clone();
+        let logged = self.token.read().unwrap().is_some();
+        json_resp(200, &json!({ "logged_in": logged && me.is_some(), "has_token": logged, "me": me }))
+    }
+
+    fn r_api(&self, body: &[u8]) -> Resp {
+        #[derive(Deserialize)]
+        struct ApiReq {
+            m: String,
+            p: String,
+            b: Option<Value>,
+        }
+        if body.len() > 1 << 20 {
+            return err(413, "too large");
+        }
+        let Ok(r) = serde_json::from_slice::<ApiReq>(body) else { return err(400, "bad request") };
+        let m = r.m.to_ascii_uppercase();
+        if !path_ok(&r.p) {
+            return err(400, "bad path");
+        }
+        if m != "GET" && !ui_write_allowed(&m, &r.p, self.my_id()) {
+            return err(403, "operation not permitted");
+        }
+        if self.token.read().unwrap().is_none() {
+            return err(401, "not_logged_in");
+        }
+        match self.api_call(&m, &r.p, r.b.as_ref()) {
+            Ok((s, b)) => {
+                let s = if (100..600).contains(&s) { s } else { 502 };
+                // Upstream is expected to be JSON; never let it be sniffed as anything else.
+                resp(s, "application/json; charset=utf-8", b)
+            }
+            Err(e) => err(502, &e),
+        }
+    }
+
+    fn r_resolve(&self, body: &[u8]) -> Resp {
+        #[derive(Deserialize)]
+        struct R {
+            u: String,
+            a: Option<String>,
+            p: String,
+        }
+        let Ok(r) = serde_json::from_slice::<R>(body) else { return err(400, "bad request") };
+        let Ok(mut tu) = Url::parse(&r.u) else { return err(400, "bad url") };
+        if tu.scheme() != "https" || host_of(&tu) != "api-v2.soundcloud.com" || !tu.path().starts_with("/media/") {
+            return err(400, "unexpected transcoding url");
+        }
+        if let Some(a) = r.a.as_deref().filter(|a| !a.is_empty() && a.len() < 4096) {
+            tu.query_pairs_mut().append_pair("track_authorization", a);
+        }
+        let pq = match tu.query() {
+            Some(q) => format!("{}?{}", tu.path(), q),
+            None => tu.path().to_string(),
+        };
+        let v = match self.api_json("GET", &pq, None) {
+            Ok(v) => v,
+            Err(e) => return err(502, &e),
+        };
+        let Some(media) = v.get("url").and_then(|u| u.as_str()).and_then(|u| Url::parse(u).ok()) else {
+            return err(502, "no stream url");
+        };
+        if !media_host_ok(&media) {
+            return err(502, "stream host not allowed");
+        }
+        if r.p != "hls" {
+            return json_resp(200, &json!({ "kind": "progressive", "url": media.as_str() }));
+        }
+        match self.parse_hls(&media, 0) {
+            Ok(v) => json_resp(200, &v),
+            Err(e) => err(502, &e),
+        }
+    }
+
+    fn parse_hls(&self, url: &Url, depth: u8) -> Result<Value, String> {
+        let text = self.get_text(url.as_str(), 4 << 20)?;
+        let mut init: Option<String> = None;
+        let mut segs: Vec<Value> = Vec::new();
+        let mut dur = 0.0f64;
+        let mut variant_next = false;
+        for line in text.lines() {
+            let l = line.trim();
+            if l.is_empty() {
+                continue;
+            }
+            if let Some(rest) = l.strip_prefix("#EXT-X-STREAM-INF") {
+                let _ = rest;
+                variant_next = true;
+                continue;
+            }
+            if l.starts_with("#EXT-X-KEY") && !l.contains("METHOD=NONE") {
+                return Err("encrypted stream".into());
+            }
+            if let Some(rest) = l.strip_prefix("#EXT-X-MAP:") {
+                if let Some(i) = rest.find("URI=\"") {
+                    let s = &rest[i + 5..];
+                    if let Some(e) = s.find('"') {
+                        let u = url.join(&s[..e]).map_err(|_| "bad init url")?;
+                        if !media_host_ok(&u) {
+                            return Err("segment host not allowed".into());
+                        }
+                        init = Some(u.to_string());
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = l.strip_prefix("#EXTINF:") {
+                dur = rest.split(',').next().and_then(|d| d.trim().parse().ok()).unwrap_or(0.0);
+                continue;
+            }
+            if l.starts_with('#') {
+                continue;
+            }
+            let u = url.join(l).map_err(|_| "bad segment url")?;
+            if !media_host_ok(&u) {
+                return Err("segment host not allowed".into());
+            }
+            if variant_next {
+                if depth > 1 {
+                    return Err("playlist nesting too deep".into());
+                }
+                return self.parse_hls(&u, depth + 1);
+            }
+            segs.push(json!({ "u": u.as_str(), "d": dur }));
+            dur = 0.0;
+        }
+        if segs.is_empty() {
+            return Err("empty playlist".into());
+        }
+        Ok(json!({ "kind": "hls", "init": init, "segs": segs }))
+    }
+
+    fn r_media(&self, req: &Request<Vec<u8>>) -> Resp {
+        let Some(u) = query_param(req, "u").and_then(|u| Url::parse(&u).ok()) else {
+            return err(400, "bad url");
+        };
+        if !media_host_ok(&u) {
+            return err(403, "host not allowed");
+        }
+        let range = req
+            .headers()
+            .get("range")
+            .and_then(|v| v.to_str().ok())
+            .filter(|r| {
+                r.len() < 64
+                    && r.starts_with("bytes=")
+                    && r[6..].bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b',')
+            })
+            .map(|s| s.to_string());
+        let mut b = self.agent.get(u.as_str()).header("Accept", "*/*");
+        if let Some(r) = &range {
+            b = b.header("Range", r.as_str());
+        }
+        let mut r = match b.call() {
+            Ok(r) => r,
+            Err(e) => return err(502, &format!("network error: {e}")),
+        };
+        let status = r.status().as_u16();
+        if status != 200 && status != 206 {
+            return err(502, &format!("CDN returned HTTP {status}"));
+        }
+        let h = |k: &str| r.headers().get(k).and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+        let ct = h("content-type").unwrap_or_default();
+        let ct = if ct.starts_with("audio/") || ct.starts_with("video/mp4") || ct == "application/octet-stream" {
+            ct
+        } else {
+            "application/octet-stream".to_string()
+        };
+        let content_range = h("content-range");
+        let body = match r.body_mut().with_config().limit(1 << 30).read_to_vec() {
+            Ok(b) => b,
+            Err(e) => return err(502, &format!("read error: {e}")),
+        };
+        let mut rb = Response::builder()
+            .status(status)
+            .header("Content-Type", ct)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Length", body.len().to_string())
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Cache-Control", "no-store");
+        if let Some(cr) = content_range.filter(|c| c.len() < 128 && c.is_ascii()) {
+            rb = rb.header("Content-Range", cr);
+        }
+        rb.body(Cow::Owned(body)).unwrap()
+    }
+
+    fn r_img(&self, req: &Request<Vec<u8>>) -> Resp {
+        let Some(u) = query_param(req, "u").and_then(|u| Url::parse(&u).ok()) else {
+            return err(400, "bad url");
+        };
+        if !image_host_ok(&u) {
+            return err(403, "host not allowed");
+        }
+        let key = u.to_string();
+        let cached = self.img.lock().unwrap().map.get(&key).cloned();
+        let (ct, data) = match cached {
+            Some(c) => c,
+            None => {
+                let (s, ct, b) = match self.get_bytes(u.as_str(), 8 << 20) {
+                    Ok(x) => x,
+                    Err(e) => return err(502, &e),
+                };
+                // Some CDN art (e.g. generated mix covers) comes back with a parameterised or generic
+                // content type, so trust the file's magic bytes and serve it with a fixed image type.
+                let Some(ct) = (if s == 200 { sniff_image(&b) } else { None }) else {
+                    append_log(&self.dir, &format!("img {} -> HTTP {s}, type {ct:?}", u.host_str().unwrap_or("")));
+                    return err(502, "not an image");
+                };
+                let ct = ct.to_string();
+                let data = Arc::new(b);
+                let mut c = self.img.lock().unwrap();
+                c.bytes += data.len();
+                c.map.insert(key.clone(), (ct.clone(), data.clone()));
+                c.order.push_back(key);
+                while c.bytes > 64 << 20 || c.order.len() > 600 {
+                    if let Some(k) = c.order.pop_front() {
+                        if let Some((_, d)) = c.map.remove(&k) {
+                            c.bytes -= d.len();
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                (ct, data)
+            }
+        };
+        Response::builder()
+            .status(200)
+            .header("Content-Type", ct)
+            .header("Cache-Control", "private, max-age=86400")
+            .header("X-Content-Type-Options", "nosniff")
+            .body(Cow::Owned(data.as_ref().clone()))
+            .unwrap()
+    }
+
+    fn r_ratings(&self) -> Resp {
+        let Some(uid) = self.my_id() else { return json_resp(200, &json!({ "ratings": {}, "playlists": {} })) };
+        let f = self.load_ratings();
+        let ur = f.users.get(&uid.to_string()).cloned().unwrap_or_default();
+        json_resp(200, &json!({ "ratings": ur.ratings, "playlists": ur.playlists }))
+    }
+
+    // ---- user playlists -----------------------------------------------------------------------
+    // The UI can't send arbitrary writes to SoundCloud; these endpoints are the only way it can
+    // change playlists, and they only act on playlists the signed-in user owns, never on the
+    // star-rating playlists (those are managed exclusively by `rate`).
+
+    fn rating_playlist_ids(&self, uid: u64) -> BTreeSet<u64> {
+        self.load_ratings()
+            .users
+            .get(&uid.to_string())
+            .map(|u| u.playlists.values().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Fetches a playlist and checks it may be edited: owned by the user and not a rating playlist.
+    /// Returns (track ids, title, sharing).
+    fn editable_playlist(&self, uid: u64, pid: u64) -> Result<(Vec<u64>, String, String), (u16, String)> {
+        if self.rating_playlist_ids(uid).contains(&pid) {
+            return Err((403, "Star-rating playlists are managed automatically".into()));
+        }
+        let (s, b) = self.api_call("GET", &format!("/playlists/{pid}"), None).map_err(|e| (502, e))?;
+        if s != 200 {
+            return Err((502, self.api_failure("GET", &format!("/playlists/{pid}"), s, &b)));
+        }
+        let v: Value = serde_json::from_slice(&b).map_err(|_| (502, "invalid JSON".to_string()))?;
+        let owner = v
+            .get("user_id")
+            .and_then(|x| x.as_u64())
+            .or_else(|| v.pointer("/user/id").and_then(|x| x.as_u64()));
+        if owner != Some(uid) {
+            return Err((403, "You can only edit your own playlists".into()));
+        }
+        let ids = v
+            .get("tracks")
+            .and_then(|t| t.as_array())
+            .map(|a| a.iter().filter_map(|t| t.get("id").and_then(|i| i.as_u64())).collect())
+            .unwrap_or_default();
+        let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let sharing = v.get("sharing").and_then(|x| x.as_str()).unwrap_or("private").to_string();
+        Ok((ids, title, sharing))
+    }
+
+    fn r_pl(&self, op: &str, body: &[u8]) -> Resp {
+        #[derive(Deserialize)]
+        struct R {
+            id: Option<u64>,
+            title: Option<String>,
+            sharing: Option<String>,
+            tracks: Option<Vec<u64>>,
+        }
+        const MAX_TRACKS: usize = 500;
+        if body.len() > 64 * 1024 {
+            return err(413, "too large");
+        }
+        let Ok(r) = serde_json::from_slice::<R>(body) else { return err(400, "bad request") };
+        let Some(uid) = self.my_id() else { return err(401, "not_logged_in") };
+        let _g = self.rate_lock.lock().unwrap(); // serialise with rating edits (same read-modify-write pattern)
+        let title = match r.title.as_deref().map(clean_title) {
+            Some(Some(t)) => Some(t),
+            Some(None) => return err(400, "Playlist names must be 1–100 characters"),
+            None => None,
+        };
+        let sharing = match r.sharing.as_deref() {
+            None => None,
+            Some("private") => Some("private"),
+            Some("public") => Some("public"),
+            Some(_) => return err(400, "bad sharing value"),
+        };
+        let tracks: Vec<u64> = r.tracks.unwrap_or_default().into_iter().filter(|&t| t > 0).collect();
+        if tracks.len() > MAX_TRACKS {
+            return err(400, "too many tracks");
+        }
+        let fail = |(s, m): (u16, String)| err(s, &m);
+
+        if op == "create" {
+            let Some(title) = title else { return err(400, "missing title") };
+            let mut seen = BTreeSet::new();
+            let ids: Vec<u64> = tracks.into_iter().filter(|t| seen.insert(*t)).collect();
+            let body = json!({ "playlist": {
+                "title": title,
+                "sharing": sharing.unwrap_or("private"),
+                "tracks": ids,
+                "_resource_type": "playlist"
+            }});
+            return match self.api_json("POST", "/playlists", Some(&body)) {
+                Ok(v) if v.get("id").and_then(|i| i.as_u64()).is_some() => json_resp(200, &v),
+                Ok(_) => err(502, "playlist create failed"),
+                Err(e) => err(502, &e),
+            };
+        }
+
+        let Some(pid) = r.id.filter(|&p| p > 0) else { return err(400, "missing playlist id") };
+        let (mut ids, cur_title, cur_sharing) = match self.editable_playlist(uid, pid) {
+            Ok(x) => x,
+            Err(e) => return fail(e),
+        };
+        let put = |ids: &[u64], title: &str, sharing: &str| {
+            let body = json!({ "playlist": { "title": title, "sharing": sharing, "tracks": ids } });
+            self.api_json("PUT", &format!("/playlists/{pid}"), Some(&body))
+        };
+        match op {
+            "add" => {
+                let before = ids.len();
+                for t in tracks {
+                    if !ids.contains(&t) {
+                        ids.push(t);
+                    }
+                }
+                let added = ids.len() - before;
+                if ids.len() > MAX_TRACKS {
+                    return err(400, "SoundCloud playlists hold at most 500 tracks");
+                }
+                if added == 0 {
+                    return json_resp(200, &json!({ "ok": true, "added": 0, "count": ids.len() }));
+                }
+                match put(&ids, &cur_title, &cur_sharing) {
+                    Ok(_) => json_resp(200, &json!({ "ok": true, "added": added, "count": ids.len() })),
+                    Err(e) => err(502, &e),
+                }
+            }
+            "remove" => {
+                let before = ids.len();
+                ids.retain(|t| !tracks.contains(t));
+                if ids.len() == before {
+                    return json_resp(200, &json!({ "ok": true, "removed": 0, "count": ids.len() }));
+                }
+                match put(&ids, &cur_title, &cur_sharing) {
+                    Ok(_) => json_resp(200, &json!({ "ok": true, "removed": before - ids.len(), "count": ids.len() })),
+                    Err(e) => err(502, &e),
+                }
+            }
+            "update" => {
+                let t = title.unwrap_or(cur_title);
+                let s = sharing.map(str::to_string).unwrap_or(cur_sharing);
+                match put(&ids, &t, &s) {
+                    Ok(_) => json_resp(200, &json!({ "ok": true, "title": t, "sharing": s })),
+                    Err(e) => err(502, &e),
+                }
+            }
+            "delete" => match self.api_call("DELETE", &format!("/playlists/{pid}"), None) {
+                Ok((s, _)) if (200..300).contains(&s) => json_resp(200, &json!({ "ok": true })),
+                Ok((s, b)) => err(502, &self.api_failure("DELETE", &format!("/playlists/{pid}"), s, &b)),
+                Err(e) => err(502, &e),
+            },
+            _ => err(404, "not found"),
+        }
+    }
+
+    fn r_rate(&self, body: &[u8]) -> Resp {
+        #[derive(Deserialize)]
+        struct R {
+            id: u64,
+            stars: u8,
+        }
+        let Ok(r) = serde_json::from_slice::<R>(body) else { return err(400, "bad request") };
+        if r.stars > 5 || r.id == 0 {
+            return err(400, "bad rating");
+        }
+        let v = self.rate(r.id, r.stars);
+        if v.get("error").is_some() {
+            return json_resp(401, &v);
+        }
+        json_resp(200, &v)
+    }
+
+    fn r_font_get(&self) -> Resp {
+        let Ok(b) = std::fs::read(self.dir.join("userfont.bin")) else { return err(404, "no font") };
+        let ct = font_type(&b).unwrap_or("application/octet-stream");
+        Response::builder()
+            .status(200)
+            .header("Content-Type", ct)
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Cache-Control", "no-store")
+            .body(Cow::Owned(b))
+            .unwrap()
+    }
+
+    fn r_font_put(&self, body: &[u8]) -> Resp {
+        if body.len() > 16 << 20 {
+            return err(413, "font too large (16 MB max)");
+        }
+        if font_type(body).is_none() {
+            return err(415, "not a TTF/OTF/WOFF/WOFF2 font");
+        }
+        match write_atomic(&self.dir.join("userfont.bin"), body) {
+            Ok(_) => json_resp(200, &json!({ "ok": true })),
+            Err(_) => err(500, "could not save font"),
+        }
+    }
+}
+
+/// Appends one sanitized line to ui.log (capped at 256 KB).
+pub fn append_log(dir: &Path, msg: &str) {
+    use std::io::Write;
+    let path = dir.join("ui.log");
+    if std::fs::metadata(&path).map(|m| m.len() > 256 * 1024).unwrap_or(false) {
+        return;
+    }
+    let line: String = msg.chars().take(2000).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn font_type(b: &[u8]) -> Option<&'static str> {
+    match b.get(..4)? {
+        [0x00, 0x01, 0x00, 0x00] | b"true" => Some("font/ttf"),
+        b"OTTO" => Some("font/otf"),
+        b"wOFF" => Some("font/woff"),
+        b"wOF2" => Some("font/woff2"),
+        _ => None,
+    }
+}

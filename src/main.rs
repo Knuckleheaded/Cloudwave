@@ -1,0 +1,788 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod discord;
+mod dpapi;
+mod net;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tao::dpi::LogicalSize;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
+use tao::window::{Fullscreen, Icon, ResizeDirection, Window, WindowBuilder};
+use url::Url;
+use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+
+const APP_URL: &str = "https://app.localhost/";
+
+pub enum UserEvent {
+    Ipc(String),
+    LoginIpc(String),
+    LoginResult(Result<(), String>),
+    BridgeCall(BridgeCall),
+    BridgeIpc(String),
+    Discord(String),
+}
+
+type BridgeReply = std::sync::mpsc::Sender<Result<(u16, Vec<u8>), String>>;
+
+/// A write request (POST/PUT/DELETE to api-v2) to be sent from a real SoundCloud page.
+pub struct BridgeCall {
+    id: u64,
+    method: String,
+    url: String,
+    auth: String,
+    body: Option<String>,
+    reply: BridgeReply,
+}
+
+/// Runs in the hidden "bridge" window (a soundcloud.com page in the signed-in browser profile).
+/// SoundCloud's bot protection (DataDome) rejects account changes that don't come from a
+/// browser, so the app sends them from here, exactly as soundcloud.com itself does. If SoundCloud
+/// answers with a security check, the window is shown with DataDome's own captcha for the *user*
+/// to solve; the app never solves or skips it. Only DataDome captcha frames are accepted.
+const BRIDGE_JS: &str = r#"
+(function () {
+  var h = location.hostname;
+  if (location.protocol !== 'https:' || (h !== 'soundcloud.com' && !h.endsWith('.soundcloud.com'))) return;
+  function post(o) { try { window.ipc.postMessage(JSON.stringify(o)); } catch (e) {} }
+  var CAPTCHA = /^https:\/\/([a-z0-9-]+\.)*captcha-delivery\.com$/;
+  var API = /^https:\/\/api-v2\.soundcloud\.com\//;
+  var overlay = null, waiting = [];
+  function ddCookie() { var m = document.cookie.match(/(?:^|;\s*)datadome=([^;]+)/); return m ? m[1] : ''; }
+  function send(c, creds, cb) {
+    var x = new XMLHttpRequest();
+    x.open(c.m, c.u, true);
+    x.withCredentials = creds;
+    x.setRequestHeader('Authorization', c.a);
+    x.setRequestHeader('Accept', 'application/json, text/javascript, */*; q=0.01');
+    if (c.b != null) x.setRequestHeader('Content-Type', 'application/json');
+    if (!creds) { var dd = ddCookie(); if (dd) x.setRequestHeader('X-DataDome-ClientId', dd); }
+    x.onload = function () { cb(x.status, x.responseText || ''); };
+    x.onerror = function () { cb(0, ''); };
+    x.send(c.b == null ? null : c.b);
+  }
+  function captchaUrl(status, text) {
+    if (status !== 403) return null;
+    try { var u = JSON.parse(text).url; var p = new URL(u); return p.protocol === 'https:' && CAPTCHA.test(p.origin) ? p.href : null; } catch (e) { return null; }
+  }
+  function showCaptcha(url) {
+    if (overlay) return;
+    post({ t: 'captcha' });
+    document.documentElement.style.cssText = 'background:#101018';
+    overlay = document.createElement('div');
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#101018;display:flex;flex-direction:column;font:14px Segoe UI,system-ui,sans-serif;color:#f4f4f7';
+    var bar = document.createElement('div');
+    bar.style.cssText = 'padding:14px 18px;line-height:1.45;background:#16161f;border-bottom:1px solid #2a2a36';
+    var b = document.createElement('b'); b.textContent = 'SoundCloud security check';
+    var s = document.createElement('div'); s.style.cssText = 'color:#a9a9b8;font-size:13px';
+    s.textContent = 'SoundCloud wants to make sure you’re human before changing your account. Complete the check below — Cloudwave continues automatically.';
+    bar.appendChild(b); bar.appendChild(s);
+    var f = document.createElement('iframe');
+    f.src = url; f.style.cssText = 'flex:1;border:0;width:100%;background:#fff';
+    overlay.appendChild(bar); overlay.appendChild(f);
+    (document.body || document.documentElement).appendChild(overlay);
+  }
+  // DataDome's captcha frame reports success with the new session cookie (what SoundCloud's own
+  // page does with it too). Only accept it from DataDome's origin and only a datadome cookie.
+  window.addEventListener('message', function (e) {
+    if (!CAPTCHA.test(e.origin)) return;
+    var d = e.data;
+    try { if (typeof d === 'string') d = JSON.parse(d); } catch (x) { return; }
+    if (!d || typeof d.cookie !== 'string' || !/^datadome=[^;\s]+/.test(d.cookie)) return;
+    document.cookie = d.cookie;
+    if (overlay) { overlay.remove(); overlay = null; }
+    post({ t: 'solved' });
+    var w = waiting; waiting = [];
+    w.forEach(function (c) { run(c, true); });
+  });
+  function run(c, retried) {
+    send(c, true, function (st, txt) {
+      if (st === 0) {
+        // credentialed CORS refused: send the DataDome id as a header instead (as DataDome's own tag can)
+        return send(c, false, function (st2, txt2) { finish(c, st2, txt2, retried); });
+      }
+      finish(c, st, txt, retried);
+    });
+  }
+  function finish(c, st, txt, retried) {
+    var cu = captchaUrl(st, txt);
+    if (cu && !retried) { waiting.push(c); showCaptcha(cu); return; }
+    post({ t: 'res', id: c.id, s: st, b: txt.length > 4000000 ? '' : txt });
+  }
+  window.__cw = {
+    call: function (id, m, u, a, b) {
+      if (!API.test(u) || !/^(POST|PUT|DELETE)$/.test(m)) { post({ t: 'res', id: id, s: 400, b: '' }); return; }
+      run({ id: id, m: m, u: u, a: a, b: b }, false);
+    }
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', function () { post({ t: 'ready' }); });
+  else post({ t: 'ready' });
+})();
+"#;
+
+/// Script injected into the SoundCloud sign-in window. It only reports the session credential
+/// and the public web client id back to the app; nothing else. The credential is taken from the
+/// Authorization header SoundCloud's own web app attaches to its API calls (works for every
+/// sign-in method: email code, password, Google, Apple), with the legacy cookie as a fallback.
+const LOGIN_JS: &str = r#"
+(function () {
+  var h = location.hostname;
+  if (location.protocol !== 'https:' || (h !== 'soundcloud.com' && !h.endsWith('.soundcloud.com'))) return;
+  var sentCid = false, lastAuth = '';
+  function isApi(u) {
+    try { var x = new URL(u, location.href); return x.protocol === 'https:' && /(^|\.)soundcloud\.com$/.test(x.hostname) && /^api/.test(x.hostname); } catch (e) { return false; }
+  }
+  function report(v) {
+    v = String(v || '').trim();
+    if (!/^(OAuth|Bearer) \S{8,}$/i.test(v) || v === lastAuth) return;
+    lastAuth = v;
+    try { window.ipc.postMessage(JSON.stringify({ t: 'token', v: v })); } catch (e) {}
+  }
+  try {
+    var XO = XMLHttpRequest.prototype.open, XS = XMLHttpRequest.prototype.setRequestHeader;
+    XMLHttpRequest.prototype.open = function (m, u) { this.__cwApi = isApi(u); return XO.apply(this, arguments); };
+    XMLHttpRequest.prototype.setRequestHeader = function (k, v) { if (this.__cwApi && /^authorization$/i.test(k)) report(v); return XS.apply(this, arguments); };
+    var F = window.fetch;
+    if (F) window.fetch = function (input, init) {
+      try {
+        var u = typeof input === 'string' ? input : (input && input.url) || String(input);
+        if (isApi(u)) {
+          var hs = (init && init.headers) || (input && input.headers);
+          if (hs) {
+            if (typeof hs.get === 'function') report(hs.get('authorization'));
+            else if (Array.isArray(hs)) hs.forEach(function (p) { if (/^authorization$/i.test(p[0])) report(p[1]); });
+            else for (var k in hs) if (/^authorization$/i.test(k)) report(hs[k]);
+          }
+        }
+      } catch (e) {}
+      return F.apply(this, arguments);
+    };
+  } catch (e) {}
+  function scan() {
+    try {
+      var m = document.cookie.match(/(?:^|;\s*)oauth_token=([^;]+)/);
+      if (m) report('OAuth ' + decodeURIComponent(m[1]));
+      if (!sentCid) {
+        var es = performance.getEntriesByType('resource');
+        for (var i = es.length - 1; i >= 0; i--) {
+          var mm = /[?&]client_id=([A-Za-z0-9]{32})(?:&|$)/.exec(es[i].name);
+          if (mm) { window.ipc.postMessage(JSON.stringify({ t: 'cid', v: mm[1] })); sentCid = true; break; }
+        }
+      }
+    } catch (e) {}
+  }
+  setInterval(scan, 1000);
+})();
+"#;
+
+/// Runs before page scripts in the main window: reports load/parse errors over IPC to ui.log.
+const DIAG_JS: &str = r#"
+(function () {
+  if (location.origin !== 'https://app.localhost') return;
+  function send(m) { try { window.ipc.postMessage('log:' + String(m).slice(0, 1500)); } catch (e) {} }
+  window.addEventListener('error', function (e) {
+    var t = e.target;
+    if (t && t !== window && (t.src || t.href)) send('load failed: ' + (t.src || t.href));
+    else send('error: ' + e.message + ' @' + e.filename + ':' + e.lineno + ':' + e.colno);
+  }, true);
+  document.addEventListener('securitypolicyviolation', function (e) { send('csp: ' + e.violatedDirective + ' ' + e.blockedURI); });
+  window.addEventListener('DOMContentLoaded', function () { send('dom ready, scripts=' + document.scripts.length + ', cw=' + typeof window.cw); });
+  window.addEventListener('load', function () { setTimeout(function () { send('loaded, cw=' + typeof window.cw + ', gated=' + document.body.classList.contains('gated')); }, 1500); });
+})();
+"#;
+
+fn host_matches(u: &Url, allowed: &[&str]) -> bool {
+    let h = u.host_str().unwrap_or("").to_ascii_lowercase();
+    allowed.iter().any(|a| h == *a || h.ends_with(&format!(".{a}")))
+}
+
+/// Pages the sign-in window may show (SoundCloud + the identity providers it offers + its bot check).
+fn login_nav_allowed(s: &str) -> bool {
+    if s == "about:blank" {
+        return true;
+    }
+    let Ok(u) = Url::parse(s) else { return false };
+    u.scheme() == "https"
+        && host_matches(
+            &u,
+            &[
+                "soundcloud.com",
+                "sndcdn.com",
+                "google.com",
+                "gstatic.com",
+                "googleusercontent.com",
+                "apple.com",
+                "facebook.com",
+                "captcha-delivery.com",
+                "datadome.co",
+            ],
+        )
+}
+
+/// Opens a link in the user's browser, but only well-known https sites.
+fn open_external(s: &str) {
+    let Ok(u) = Url::parse(s) else { return };
+    if u.scheme() != "https" || !host_matches(&u, &["soundcloud.com", "squig.link", "github.com", "catppuccin.com", "discord.com"]) {
+        return;
+    }
+    let _ = std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", u.as_str()])
+        .spawn();
+}
+
+/// Window/taskbar icon: the multi-size Cloudwave .ico embedded by build.rs (resource id 1), so
+/// Windows picks the crisp 16/24/32/48 px frame for each DPI. Falls back to a drawn disc.
+fn make_icon(px: u32) -> Icon {
+    Icon::from_resource(1, Some(tao::dpi::PhysicalSize::new(px, px))).unwrap_or_else(|_| make_icon_fallback())
+}
+
+/// (title-bar icon, taskbar/Alt+Tab icon) sized for the display scale so they stay sharp.
+fn window_icons(t: &tao::event_loop::EventLoopWindowTarget<UserEvent>) -> (Icon, Icon) {
+    let s = t.primary_monitor().map(|m| m.scale_factor()).unwrap_or(1.0).clamp(1.0, 4.0);
+    (make_icon((16.0 * s).round() as u32), make_icon((32.0 * s).round() as u32))
+}
+
+fn make_icon_fallback() -> Icon {
+    const N: u32 = 64;
+    let mut px = vec![0u8; (N * N * 4) as usize];
+    let c = (N as f32 - 1.0) / 2.0;
+    for y in 0..N {
+        for x in 0..N {
+            let dx = x as f32 - c;
+            let dy = y as f32 - c;
+            let d = (dx * dx + dy * dy).sqrt();
+            let i = ((y * N + x) * 4) as usize;
+            if d <= c {
+                let t = (x + y) as f32 / (2.0 * N as f32);
+                let (mut r, mut g, mut b) = (255.0, 90.0 - 40.0 * t, 31.0 + 130.0 * t);
+                // concentric grooves + label
+                if d < c * 0.34 {
+                    r = 20.0;
+                    g = 20.0;
+                    b = 28.0;
+                } else if (d as i32) % 5 == 0 {
+                    r *= 0.85;
+                    g *= 0.85;
+                    b *= 0.85;
+                }
+                if d < c * 0.1 {
+                    r = 255.0;
+                    g = 255.0;
+                    b = 255.0;
+                }
+                let a = ((c - d).clamp(0.0, 1.0) * 255.0) as u8;
+                px[i..i + 4].copy_from_slice(&[r as u8, g as u8, b as u8, a]);
+            }
+        }
+    }
+    Icon::from_rgba(px, N, N).expect("icon")
+}
+
+fn resize_dir(s: &str) -> Option<ResizeDirection> {
+    Some(match s {
+        "n" => ResizeDirection::North,
+        "s" => ResizeDirection::South,
+        "e" => ResizeDirection::East,
+        "w" => ResizeDirection::West,
+        "ne" => ResizeDirection::NorthEast,
+        "nw" => ResizeDirection::NorthWest,
+        "se" => ResizeDirection::SouthEast,
+        "sw" => ResizeDirection::SouthWest,
+        _ => return None,
+    })
+}
+
+struct Login {
+    window: Window,
+    webview: WebView,
+    _ctx: WebContext,
+}
+
+fn open_login(
+    target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+    proxy: &EventLoopProxy<UserEvent>,
+    data_dir: &std::path::Path,
+) -> Option<Login> {
+    let (small, big) = window_icons(target);
+    let window = WindowBuilder::new()
+        .with_title("Sign in to SoundCloud — Cloudwave")
+        .with_inner_size(LogicalSize::new(520.0, 780.0))
+        .with_window_icon(Some(small))
+        .with_taskbar_icon(Some(big))
+        .build(target)
+        .ok()?;
+    let mut ctx = WebContext::new(Some(data_dir.join("webview-login")));
+    let p = proxy.clone();
+    let webview = WebViewBuilder::new_with_web_context(&mut ctx)
+        .with_url("https://soundcloud.com/signin")
+        .with_initialization_script(LOGIN_JS)
+        .with_devtools(false)
+        .with_ipc_handler(move |req| {
+            let ok = Url::parse(&req.uri().to_string())
+                .map(|u| u.scheme() == "https" && host_matches(&u, &["soundcloud.com"]))
+                .unwrap_or(false);
+            if ok {
+                let _ = p.send_event(UserEvent::LoginIpc(req.into_body()));
+            }
+        })
+        .with_navigation_handler(|u| {
+            if login_nav_allowed(&u) {
+                true
+            } else {
+                open_external(&u);
+                false
+            }
+        })
+        .with_new_window_req_handler(|u, _| {
+            if login_nav_allowed(&u) {
+                NewWindowResponse::Allow
+            } else {
+                NewWindowResponse::Deny
+            }
+        })
+        .build(&window)
+        .ok()?;
+    Some(Login { window, webview, _ctx: ctx })
+}
+
+/// Hidden soundcloud.com page used to send account changes (see BRIDGE_JS). Created on demand,
+/// closed after a couple of idle minutes. Shown only when SoundCloud asks for a security check.
+struct Bridge {
+    window: Window,
+    webview: WebView,
+    _ctx: WebContext,
+    ready: bool,
+    visible: bool,
+    queue: Vec<String>,
+    pending: std::collections::HashMap<u64, BridgeReply>,
+    last_used: Instant,
+}
+
+const BRIDGE_IDLE: Duration = Duration::from_secs(120);
+const BRIDGE_CONNECT: Duration = Duration::from_secs(25);
+// A tiny soundcloud.com document: gives the bridge SoundCloud's origin and cookies without
+// running the whole SoundCloud web app in the background.
+const BRIDGE_URL: &str = "https://soundcloud.com/robots.txt";
+
+fn open_bridge(
+    target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+    proxy: &EventLoopProxy<UserEvent>,
+    data_dir: &std::path::Path,
+) -> Option<Bridge> {
+    let (small, big) = window_icons(target);
+    let window = WindowBuilder::new()
+        .with_title("SoundCloud security check — Cloudwave")
+        .with_inner_size(LogicalSize::new(520.0, 720.0))
+        .with_visible(false)
+        .with_window_icon(Some(small))
+        .with_taskbar_icon(Some(big))
+        .build(target)
+        .ok()?;
+    // Same isolated profile as the sign-in window: it holds SoundCloud's own cookies.
+    let mut ctx = WebContext::new(Some(data_dir.join("webview-login")));
+    let p = proxy.clone();
+    let webview = WebViewBuilder::new_with_web_context(&mut ctx)
+        .with_url(BRIDGE_URL)
+        .with_initialization_script(BRIDGE_JS)
+        .with_devtools(false)
+        .with_ipc_handler(move |req| {
+            let ok = Url::parse(&req.uri().to_string())
+                .map(|u| u.scheme() == "https" && host_matches(&u, &["soundcloud.com"]))
+                .unwrap_or(false);
+            if ok {
+                let _ = p.send_event(UserEvent::BridgeIpc(req.into_body()));
+            }
+        })
+        .with_navigation_handler(|u| u == BRIDGE_URL || login_nav_allowed(&u))
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .build(&window)
+        .ok()?;
+    Some(Bridge {
+        window,
+        webview,
+        _ctx: ctx,
+        ready: false,
+        visible: false,
+        queue: Vec::new(),
+        pending: Default::default(),
+        last_used: Instant::now(),
+    })
+}
+
+fn close_bridge(bridge: &mut Option<Bridge>, why: &str) {
+    if let Some(b) = bridge.take() {
+        for (_, tx) in b.pending {
+            let _ = tx.send(Err(why.to_string()));
+        }
+    }
+}
+
+fn main() {
+    let data_dir = net::data_dir();
+    let _ = std::fs::create_dir_all(&data_dir);
+    // Finish a sign-out from the previous run: wipe the isolated sign-in browser profile.
+    if data_dir.join("purge_login").exists() {
+        let _ = std::fs::remove_dir_all(data_dir.join("webview-login"));
+        let _ = std::fs::remove_file(data_dir.join("purge_login"));
+    }
+
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    let state = Arc::new(net::State::new(data_dir.clone()));
+    {
+        // Account changes are handed to the bridge window on the UI thread; the calling worker
+        // thread waits (up to 5 min, so there's time to solve a security check).
+        let p = std::sync::Mutex::new(proxy.clone());
+        let next_id = std::sync::atomic::AtomicU64::new(1);
+        state.set_bridge(Box::new(move |method, url, auth, body| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let id = next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let call = BridgeCall { id, method: method.into(), url: url.into(), auth: auth.into(), body, reply: tx };
+            p.lock()
+                .map_err(|_| "internal error".to_string())?
+                .send_event(UserEvent::BridgeCall(call))
+                .map_err(|_| "Cloudwave is closing".to_string())?;
+            rx.recv_timeout(Duration::from_secs(300))
+                .unwrap_or_else(|_| Err("SoundCloud's security check wasn't completed".into()))
+        }));
+    }
+
+    let (small, big) = window_icons(&event_loop);
+    let window = WindowBuilder::new()
+        .with_title("Cloudwave")
+        .with_inner_size(LogicalSize::new(1440.0, 900.0))
+        .with_min_inner_size(LogicalSize::new(980.0, 620.0))
+        .with_decorations(false)
+        .with_undecorated_shadow(true)
+        .with_window_icon(Some(small))
+        .with_taskbar_icon(Some(big))
+        .build(&event_loop)
+        .expect("failed to create window");
+
+    let mut main_ctx = WebContext::new(Some(data_dir.join("webview")));
+    let st = state.clone();
+    let ipc_proxy = proxy.clone();
+    let webview = WebViewBuilder::new_with_web_context(&mut main_ctx)
+        .with_url(APP_URL)
+        .with_https_scheme(true)
+        .with_background_color((10, 10, 14, 255))
+        .with_autoplay(true)
+        .with_devtools(cfg!(debug_assertions))
+        .with_browser_accelerator_keys(cfg!(debug_assertions))
+        .with_default_context_menus(cfg!(debug_assertions))
+        .with_asynchronous_custom_protocol("app".into(), move |_id, req, responder| {
+            let st = st.clone();
+            std::thread::spawn(move || {
+                let r = st.handle(req);
+                responder.respond(r);
+            });
+        })
+        .with_initialization_script(DIAG_JS)
+        .with_ipc_handler(move |req| {
+            if req.uri().to_string().starts_with(APP_URL) {
+                let _ = ipc_proxy.send_event(UserEvent::Ipc(req.into_body()));
+            }
+        })
+        .with_navigation_handler(|u| {
+            if u.starts_with(APP_URL) {
+                true
+            } else {
+                open_external(&u);
+                false
+            }
+        })
+        .with_new_window_req_handler(|u, _| {
+            open_external(&u);
+            NewWindowResponse::Deny
+        })
+        .build(&window)
+        .expect("failed to create WebView2 (is the WebView2 runtime installed?)");
+
+    let mut login: Option<Login> = None;
+    let mut bridge: Option<Bridge> = None;
+    let discord = {
+        let p = proxy.clone();
+        discord::spawn(data_dir.clone(), Box::new(move |s| { let _ = p.send_event(UserEvent::Discord(s)); }))
+    };
+    let mut login_busy = false;
+    let mut tried_token: Option<String> = None;
+    let mut seen_cookie_names = String::new();
+    let mut next_poll = Instant::now();
+    let mut was_max = false;
+    let mut was_min = false;
+
+    event_loop.run(move |event, target, control_flow| {
+        let _keep = &main_ctx;
+        let mut candidate: Option<String> = None;
+
+        match event {
+            Event::WindowEvent { window_id, event, .. } => {
+                if window_id == window.id() {
+                    match event {
+                        WindowEvent::CloseRequested => *control_flow = ControlFlow::Exit,
+                        WindowEvent::Resized(_) => {
+                            // Minimized: hide the WebView so Chromium stops rendering entirely
+                            // (audio keeps playing). This is what Microsoft recommends for WebView2.
+                            let min = window.is_minimized();
+                            if min != was_min {
+                                was_min = min;
+                                let _ = webview.set_visible(!min);
+                            }
+                            let m = window.is_maximized();
+                            if !min && m != was_max {
+                                was_max = m;
+                                let _ = webview.evaluate_script(&format!("window.cw&&window.cw.onMax({m})"));
+                            }
+                        }
+                        WindowEvent::Focused(f) => {
+                            let _ = webview.evaluate_script(&format!("window.cw&&window.cw.onFocus({f})"));
+                        }
+                        _ => {}
+                    }
+                } else if login.as_ref().map(|l| l.window.id() == window_id).unwrap_or(false) {
+                    if let WindowEvent::CloseRequested = event {
+                        login = None;
+                        login_busy = false;
+                        let _ = webview.evaluate_script("window.cw&&window.cw.onLoginCancel()");
+                    }
+                } else if bridge.as_ref().map(|b| b.window.id() == window_id).unwrap_or(false) {
+                    if let WindowEvent::CloseRequested = event {
+                        close_bridge(&mut bridge, "Security check closed — the change wasn't saved");
+                        let _ = webview.evaluate_script("window.cw&&window.cw.onCaptcha&&window.cw.onCaptcha(false)");
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::BridgeCall(c)) => {
+                if login.is_some() {
+                    let _ = c.reply.send(Err("Finish signing in first".into()));
+                } else {
+                    if bridge.is_none() {
+                        bridge = open_bridge(target, &proxy, &data_dir);
+                    }
+                    match bridge.as_mut() {
+                        None => {
+                            let _ = c.reply.send(Err("Couldn't open the SoundCloud connection window".into()));
+                        }
+                        Some(b) => {
+                            let js = |v: &str| serde_json::to_string(v).unwrap_or_else(|_| "\"\"".into());
+                            let body = c.body.as_deref().map(js).unwrap_or_else(|| "null".into());
+                            let script = format!(
+                                "window.__cw&&window.__cw.call({},{},{},{},{})",
+                                c.id,
+                                js(&c.method),
+                                js(&c.url),
+                                js(&c.auth),
+                                body
+                            );
+                            b.last_used = Instant::now();
+                            b.pending.insert(c.id, c.reply);
+                            if b.ready {
+                                let _ = b.webview.evaluate_script(&script);
+                            } else {
+                                b.queue.push(script);
+                            }
+                        }
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::Discord(s)) => {
+                let js = format!(
+                    "window.cw&&window.cw.onDiscord&&window.cw.onDiscord({})",
+                    serde_json::to_string(&s).unwrap_or_else(|_| "\"\"".into())
+                );
+                let _ = webview.evaluate_script(&js);
+            }
+            Event::UserEvent(UserEvent::BridgeIpc(msg)) => {
+                if let (Some(b), Ok(v)) = (bridge.as_mut(), serde_json::from_str::<serde_json::Value>(&msg)) {
+                    b.last_used = Instant::now();
+                    match v.get("t").and_then(|x| x.as_str()) {
+                        Some("ready") => {
+                            if b.ready {
+                                // page reloaded: requests already sent from the old page won't answer
+                                for (_, tx) in b.pending.drain() {
+                                    let _ = tx.send(Err("SoundCloud connection reset — please try again".into()));
+                                }
+                            }
+                            b.ready = true;
+                            for s in std::mem::take(&mut b.queue) {
+                                let _ = b.webview.evaluate_script(&s);
+                            }
+                        }
+                        Some("res") => {
+                            let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let status = v.get("s").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
+                            let text = v.get("b").and_then(|x| x.as_str()).unwrap_or("").as_bytes().to_vec();
+                            if let Some(tx) = b.pending.remove(&id) {
+                                let r = if status == 0 {
+                                    Err("Couldn't reach SoundCloud".to_string())
+                                } else {
+                                    Ok((status, text))
+                                };
+                                let _ = tx.send(r);
+                            }
+                        }
+                        Some("captcha") => {
+                            net::append_log(&data_dir, "bridge: SoundCloud asked for a security check");
+                            b.visible = true;
+                            b.window.set_visible(true);
+                            b.window.set_focus();
+                            let _ = webview.evaluate_script("window.cw&&window.cw.onCaptcha&&window.cw.onCaptcha(true)");
+                        }
+                        Some("solved") => {
+                            net::append_log(&data_dir, "bridge: security check solved");
+                            b.visible = false;
+                            b.window.set_visible(false);
+                            let _ = webview.evaluate_script("window.cw&&window.cw.onCaptcha&&window.cw.onCaptcha(false)");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::Ipc(msg)) => match msg.as_str() {
+                "min" => window.set_minimized(true),
+                "max" => window.set_maximized(!window.is_maximized()),
+                "close" => *control_flow = ControlFlow::Exit,
+                "drag" => {
+                    let _ = window.drag_window();
+                }
+                "fs" => {
+                    if window.fullscreen().is_some() {
+                        window.set_fullscreen(None)
+                    } else {
+                        window.set_fullscreen(Some(Fullscreen::Borderless(None)))
+                    }
+                }
+                "login" => {
+                    if let Some(l) = &login {
+                        l.window.set_focus();
+                    } else {
+                        tried_token = None;
+                        close_bridge(&mut bridge, "Signing in again — please retry");
+                        login = open_login(target, &proxy, &data_dir);
+                        if login.is_none() {
+                            let _ = webview.evaluate_script("window.cw&&window.cw.onLoginError('Could not open the sign-in window')");
+                        }
+                    }
+                }
+                "purge-login" => {
+                    close_bridge(&mut bridge, "Signed out");
+                    if login.is_none() && std::fs::remove_dir_all(data_dir.join("webview-login")).is_ok() {
+                        let _ = std::fs::remove_file(data_dir.join("purge_login"));
+                    }
+                }
+                m if m.starts_with("resize:") => {
+                    if let Some(d) = resize_dir(&m[7..]) {
+                        let _ = window.drag_resize_window(d);
+                    }
+                }
+                m if m.starts_with("open:") => open_external(&m[5..]),
+                m if m.starts_with("log:") => net::append_log(&data_dir, &m[4..]),
+                m if m.starts_with("presence:") => {
+                    if let Some(w) = discord::parse(&m[9..]) {
+                        let _ = discord.send(w);
+                    }
+                }
+                _ => {}
+            },
+            Event::UserEvent(UserEvent::LoginIpc(msg)) => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg) {
+                    let val = v.get("v").and_then(|x| x.as_str()).unwrap_or("");
+                    match v.get("t").and_then(|x| x.as_str()) {
+                        Some("cid") => state.set_client_id(val),
+                        Some("token") => candidate = Some(val.to_string()),
+                        _ => {}
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::LoginResult(r)) => {
+                login_busy = false;
+                net::append_log(&data_dir, &match &r { Ok(()) => "login: ok".to_string(), Err(e) => format!("login: failed: {e}") });
+                match r {
+                    Ok(()) => {
+                        login = None;
+                        let _ = webview.evaluate_script("window.cw&&window.cw.onLogin()");
+                    }
+                    Err(e) => {
+                        let js = format!(
+                            "window.cw&&window.cw.onLoginError({})",
+                            serde_json::to_string(&e).unwrap_or_else(|_| "\"error\"".into())
+                        );
+                        let _ = webview.evaluate_script(&js);
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // While the sign-in window is open, poll its cookie jar (also catches HttpOnly cookies).
+        if let Some(l) = &login {
+            if Instant::now() >= next_poll {
+                next_poll = Instant::now() + Duration::from_millis(900);
+                if candidate.is_none() {
+                    if let Ok(cookies) = l.webview.cookies_for_url("https://soundcloud.com/") {
+                        candidate = cookies
+                            .iter()
+                            .find(|c| c.name() == "oauth_token" && !c.value().is_empty())
+                            .map(|c| format!("OAuth {}", c.value()));
+                        // Diagnostics only: cookie *names* (never values), logged when they change.
+                        let mut names: Vec<&str> = cookies.iter().map(|c| c.name()).collect();
+                        names.sort_unstable();
+                        names.dedup();
+                        let joined = names.join(",");
+                        if joined != seen_cookie_names {
+                            net::append_log(&data_dir, &format!("login cookies: {joined}"));
+                            seen_cookie_names = joined;
+                        }
+                    }
+                }
+            }
+            if *control_flow != ControlFlow::Exit {
+                *control_flow = ControlFlow::WaitUntil(next_poll);
+            }
+        } else if *control_flow != ControlFlow::Exit {
+            *control_flow = ControlFlow::Wait;
+        }
+
+        // Bridge housekeeping: give up if the page never loads; close it when idle.
+        let mut bridge_deadline = None;
+        if let Some(b) = &bridge {
+            let now = Instant::now();
+            if !b.ready && now >= b.last_used + BRIDGE_CONNECT {
+                net::append_log(&data_dir, "bridge: soundcloud.com page didn't load");
+                close_bridge(&mut bridge, "Couldn't connect to SoundCloud — please try again");
+            } else if b.ready && b.pending.is_empty() && !b.visible && now >= b.last_used + BRIDGE_IDLE {
+                bridge = None;
+            } else {
+                bridge_deadline = Some(b.last_used + if b.ready { BRIDGE_IDLE } else { BRIDGE_CONNECT });
+            }
+        }
+        if let Some(d) = bridge_deadline {
+            match *control_flow {
+                ControlFlow::Exit => {}
+                ControlFlow::WaitUntil(t) if t <= d => {}
+                _ => *control_flow = ControlFlow::WaitUntil(d.max(Instant::now() + Duration::from_millis(250))),
+            }
+        }
+
+        if let Some(tok) = candidate {
+            if login.is_some()
+                && !login_busy
+                && net::normalize_auth(&tok).is_some()
+                && tried_token.as_deref() != Some(tok.as_str())
+            {
+                login_busy = true;
+                tried_token = Some(tok.clone());
+                let scheme = tok.split(' ').next().unwrap_or("?");
+                net::append_log(&data_dir, &format!("login: verifying {scheme} credential"));
+                let st = state.clone();
+                let p = proxy.clone();
+                std::thread::spawn(move || {
+                    let r = st.complete_login(&tok);
+                    let _ = p.send_event(UserEvent::LoginResult(r));
+                });
+            }
+        }
+    });
+}
