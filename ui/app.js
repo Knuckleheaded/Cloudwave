@@ -243,7 +243,70 @@ function sanitizeTheme(t) {
   if (!t || typeof t !== 'object' || !t.c || typeof t.c !== 'object') return null;
   const out = { id: typeof t.id === 'string' && /^[a-z0-9]{4,16}$/.test(t.id) ? t.id : newThemeId(), n: cleanThemeName(t.n) || 'My theme', m: t.m === 'light' ? 'light' : 'dark', r: Math.round(num(t.r, 0, 24, 14)), c: {} };
   for (const [k] of THEME_COLORS) { if (!hexOk(t.c[k])) return null; out.c[k] = t.c[k].toLowerCase(); }
+  // Background image: `img` is a version stamp (0 = none) that also busts the cache; dim/blur in %/px.
+  out.img = Math.round(num(t.img, 0, 9e15, 0));
+  out.dim = Math.round(num(t.dim, 0, 90, 40));
+  out.blur = Math.round(num(t.blur, 0, 40, 0));
   return out;
+}
+
+// ---- Theme background images -----------------------------------------------------------------
+// Every picture is decoded and re-encoded on a canvas before it's stored, so only plain pixels
+// are kept (no metadata, no scripts, no odd formats), scaled to at most 2560 px.
+const THEME_IMG_TYPES = /^image\/(png|jpeg|webp|gif|bmp|avif)$/;
+const themeImgUrl = (t, kind = 'full') => (t && t.img ? `/themeimg?id=${t.id}&k=${kind}&v=${t.img}` : '');
+function loadImageSize(blob) {
+  // <img> reads the size from the header without decoding the pixels, so huge images are rejected
+  // before they can use gigabytes of memory.
+  return new Promise((res, rej) => {
+    const u = URL.createObjectURL(blob), im = new Image();
+    im.onload = () => { URL.revokeObjectURL(u); res([im.naturalWidth, im.naturalHeight]); };
+    im.onerror = () => { URL.revokeObjectURL(u); rej(new Error('That image couldn’t be read')); };
+    im.src = u;
+  });
+}
+function encodeScaled(bmp, max, q) {
+  const s = Math.min(1, max / Math.max(bmp.width, bmp.height));
+  const cv = document.createElement('canvas');
+  cv.width = Math.max(1, Math.round(bmp.width * s));
+  cv.height = Math.max(1, Math.round(bmp.height * s));
+  const g = cv.getContext('2d');
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(bmp, 0, 0, cv.width, cv.height);
+  return new Promise((res, rej) => cv.toBlob((b) => {
+    if (b && b.type === 'image/webp') return res(b);
+    cv.toBlob((j) => (j ? res(j) : rej(new Error('Couldn’t encode the image'))), 'image/jpeg', q);
+  }, 'image/webp', q));
+}
+async function reencodeImage(blob) {
+  if (!THEME_IMG_TYPES.test(blob.type)) throw new Error('Use a PNG, JPG, WebP, GIF, BMP or AVIF picture');
+  if (blob.size > 25 * 1024 * 1024) throw new Error('That picture is too large (25 MB max)');
+  const [w, hgt] = await loadImageSize(blob);
+  if (!w || !hgt || w * hgt > 64e6) throw new Error('That picture is too big (64 megapixels max)');
+  let bmp;
+  try { bmp = await createImageBitmap(blob); } catch { throw new Error('That image couldn’t be read'); }
+  try { return { full: await encodeScaled(bmp, 2560, 0.88), thumb: await encodeScaled(bmp, 360, 0.8) }; } finally { bmp.close(); }
+}
+async function uploadThemeImg(id, imgs) {
+  for (const k of ['thumb', 'full']) {
+    const r = await fetch(`/themeimg?id=${id}&k=${k}`, { method: 'POST', body: imgs[k] });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'upload failed');
+  }
+}
+const deleteThemeImg = (id) => fetch(`/themeimg?id=${id}`, { method: 'DELETE' }).catch(() => {});
+// Theme file (.cwtheme): the share code plus the picture as a data URL. Strictly checked on import.
+const THEME_FILE_IMG = /^data:image\/(webp|jpeg|png);base64,([A-Za-z0-9+/]+={0,2})$/;
+function blobToDataUrl(b) {
+  return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result)); r.onerror = () => rej(new Error('read failed')); r.readAsDataURL(b); });
+}
+function dataUrlToBlob(s) {
+  const m = typeof s === 'string' && s.length <= 22e6 ? THEME_FILE_IMG.exec(s) : null;
+  if (!m) return null;
+  let bin;
+  try { bin = atob(m[2]); } catch { return null; }
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: 'image/' + m[1] });
 }
 const hexRgb = (hx) => [1, 3, 5].map((i) => parseInt(hx.slice(i, i + 2), 16));
 const rgbHex = (a) => '#' + a.map((v) => Math.round(clamp(v, 0, 255)).toString(16).padStart(2, '0')).join('');
@@ -286,7 +349,22 @@ function parseThemeCode(s) {
     } else j = JSON.parse(s);
   } catch { return null; }
   if (j && j.cloudwaveTheme) j = j.cloudwaveTheme;
-  return j ? sanitizeTheme({ n: j.n, m: j.m, r: j.r, c: j.c }) : null;
+  return j ? sanitizeTheme({ n: j.n, m: j.m, r: j.r, c: j.c, dim: j.dim, blur: j.blur }) : null;
+}
+// A .cwtheme file: { cloudwaveTheme: {…}, image?: "data:image/webp;base64,…" }. Anything else → code.
+function parseThemeFile(txt) {
+  let j = null;
+  if (/^\s*\{/.test(txt)) { try { j = JSON.parse(txt); } catch { return null; } }
+  if (!j || typeof j !== 'object' || !j.cloudwaveTheme || typeof j.cloudwaveTheme !== 'object') {
+    const t = parseThemeCode(txt);
+    return t ? { t, image: null } : null;
+  }
+  const c = j.cloudwaveTheme;
+  const t = sanitizeTheme({ n: c.n, m: c.m, r: c.r, c: c.c, dim: c.dim, blur: c.blur });
+  if (!t) return null;
+  if (j.image == null) return { t, image: null };
+  const image = dataUrlToBlob(j.image);
+  return image ? { t, image } : null;
 }
 const FONTS = ['Segoe UI Variable Text', 'Segoe UI', 'Bahnschrift', 'Cascadia Code', 'Consolas', 'Georgia', 'Trebuchet MS', 'Verdana', 'Candara', 'Corbel', 'Franklin Gothic Medium', 'Arial Black', 'Ink Free', 'Segoe Print', 'Comic Sans MS'];
 
@@ -301,6 +379,11 @@ const S = {
   current: null, history: [], hpos: -1, route: { v: 'home' }, autoplay: false,
 };
 S.customThemes = (Array.isArray(store.get('cw.themes', [])) ? store.get('cw.themes', []) : []).map(sanitizeTheme).filter(Boolean).slice(0, 60);
+// Tidy up pictures left behind by themes that no longer exist (e.g. the app closed mid-save).
+// Only when the theme list was actually read, so a storage hiccup can never wipe them.
+if (Array.isArray(store.get('cw.themes', null))) {
+  setTimeout(() => fetch('/themeimg/prune', { method: 'POST', body: JSON.stringify(S.customThemes.filter((t) => t.img).map((t) => t.id)) }).catch(() => {}), 8000);
+}
 if (!THEMES.some((t) => t.id === S.set.theme) && !(String(S.set.theme).startsWith('custom:') && customThemeById(String(S.set.theme).slice(7)))) S.set.theme = 'midnight';
 const saveSettings = debounce(() => store.set('cw.settings', Object.assign({}, S.set, { eq: S.eq })), 300);
 
@@ -328,8 +411,9 @@ async function applyAppearance() {
   root.style.setProperty('--font', `"${fam || 'Segoe UI'}", "Segoe UI", system-ui, sans-serif`);
   readThemeColors();
 }
-// Live preview while editing a theme; null = show the saved choice.
-let previewTheme = null;
+// Live preview while editing a theme; null = show the saved choice. previewImgUrl is an object URL
+// for a picture chosen in the editor but not saved yet.
+let previewTheme = null, previewImgUrl = '';
 function applyThemeVars() {
   const root = document.documentElement;
   const sel = String(S.set.theme || '');
@@ -345,10 +429,29 @@ function applyThemeVars() {
     for (const k of THEME_VAR_NAMES) root.style.removeProperty(k);
     root.style.colorScheme = '';
   }
+  setBgImage(t && t.img ? (previewTheme && previewImgUrl) || themeImgUrl(t) : '', t);
+}
+// Static layer under the ambient blobs: painted once, so it costs nothing while music plays.
+let bgImgShown = '';
+function setBgImage(url, t) {
+  const layer = $('#ambient .bgimg i');
+  if (!layer) return;
+  document.body.classList.toggle('has-bgimg', !!url);
+  if (url) {
+    const st = document.documentElement.style;
+    st.setProperty('--bgimg-dim', String(t.dim / 100));
+    st.setProperty('--bgimg-blur', t.blur + 'px');
+    st.setProperty('--bgimg-scale', String(1 + t.blur / 250)); // hide the soft edges blur leaves
+  }
+  if (url === bgImgShown) return;
+  bgImgShown = url;
+  // url is our own /themeimg path (validated id, numeric version) or a blob: URL, never user text
+  layer.style.backgroundImage = url ? `url("${url}")` : '';
 }
 function endThemePreview() {
   if (!previewTheme) return;
   previewTheme = null;
+  if (previewImgUrl) { URL.revokeObjectURL(previewImgUrl); previewImgUrl = ''; }
   applyThemeVars();
   readThemeColors();
 }
@@ -2375,9 +2478,11 @@ function customThemeNodes(body) {
   const list = h('div', { class: 'themes' });
   for (const t of S.customThemes) {
     const id = 'custom:' + t.id;
-    const card = h('div', { class: 'theme-card custom' + (S.set.theme === id ? ' on' : ''), role: 'button', tabindex: '0', title: 'Use this theme' },
-      swatch([t.c.bg, t.c.surface, t.c.accent, t.c.accent2]),
-      h('b', { text: t.n }), h('span', { text: t.m === 'light' ? 'Your theme · light' : 'Your theme' }),
+    const thumb = t.img ? h('div', { class: 'tc-img' }) : null;
+    if (thumb) thumb.style.backgroundImage = `url("${themeImgUrl(t, 'thumb')}")`;
+    const card = h('div', { class: 'theme-card custom' + (t.img ? ' has-img' : '') + (S.set.theme === id ? ' on' : ''), role: 'button', tabindex: '0', title: 'Use this theme' },
+      thumb, swatch([t.c.bg, t.c.surface, t.c.accent, t.c.accent2]),
+      h('b', { text: t.n }), h('span', { text: 'Your theme' + (t.m === 'light' ? ' · light' : '') + (t.img ? ' · picture' : '') }),
       h('div', { class: 'tc-tools' },
         h('button', { title: 'Edit', onclick: (e) => { e.stopPropagation(); themeEditor(body, t); } }, ic('edit')),
         h('button', { title: 'Share (copy code)', onclick: (e) => { e.stopPropagation(); shareTheme(t); } }, ic('copy')),
@@ -2386,6 +2491,7 @@ function customThemeNodes(body) {
           if (!(await confirmDialog('Delete theme?', `“${t.n}” will be removed from this PC. Anyone you shared it with keeps their copy.`, 'Delete', true))) return;
           S.customThemes = S.customThemes.filter((x) => x.id !== t.id);
           saveCustomThemes();
+          if (t.img) deleteThemeImg(t.id);
           if (S.set.theme === id) { S.set.theme = 'midnight'; saveSettings(); applyAppearance(); }
           rerenderAppearance(body);
         } }, ic('trash'))));
@@ -2402,16 +2508,35 @@ function customThemeNodes(body) {
       h('button', { class: 'btn small', onclick: () => importThemeDialog(body) }, ic('upload'), 'Import theme')),
   ].concat(S.customThemes.length ? [list] : []);
 }
-function shareTheme(t) {
+// imgBlob: an unsaved picture from the editor; otherwise a saved theme's picture is read back.
+function shareTheme(t, imgBlob) {
   const code = themeCode(t);
   const ta = h('textarea', { class: 'field code', readonly: true, rows: '4', spellcheck: 'false' });
   ta.value = code;
   const copy = h('button', { class: 'btn primary' }, ic('copy'), 'Copy code');
   copy.onclick = () => navigator.clipboard.writeText(code).then(() => toast('Theme code copied — send it to a friend'), () => { ta.focus(); ta.select(); toast('Press Ctrl+C to copy', true); });
+  const file = h('button', { class: 'btn' }, ic('download'), t.img ? 'Save file with picture' : 'Save as file');
+  file.onclick = async () => {
+    file.disabled = true;
+    try {
+      const out = { cloudwaveTheme: { v: 1, n: t.n, m: t.m, r: t.r, c: t.c, dim: t.dim, blur: t.blur } };
+      if (t.img) {
+        let b = imgBlob;
+        if (!b) { const r = await fetch(themeImgUrl(t)); if (!r.ok) throw new Error('picture not found'); b = await r.blob(); }
+        out.image = await blobToDataUrl(b);
+      }
+      const r = await fetch('/theme-export?name=' + encodeURIComponent(t.n), { method: 'POST', body: JSON.stringify(out) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || 'save failed');
+      toast(`Saved “${j.file}” to your Downloads`);
+    } catch (e) { toast('Couldn’t save the theme file: ' + e.message, true); }
+    file.disabled = false;
+  };
   const close = openDialog(`Share “${t.n}”`, [
     h('p', { class: 'help', text: 'Send this code to anyone. In Cloudwave they open Settings → Appearance → Import theme and paste it.' }),
     swatch([t.c.bg, t.c.surface, t.c.text, t.c.accent, t.c.accent2, t.c.star]), ta,
-  ], [h('button', { class: 'btn', text: 'Done', onclick: () => close() }), copy]);
+    t.img ? h('p', { class: 'help', text: 'The code has the colours only. To share the background picture too, save a theme file and send that instead.' }) : null,
+  ], [h('button', { class: 'btn', text: 'Done', onclick: () => close() }), file, copy]);
   setTimeout(() => { ta.focus(); ta.select(); }, 0);
 }
 function importThemeDialog(body) {
@@ -2421,14 +2546,23 @@ function importThemeDialog(body) {
   const ok = h('button', { class: 'btn primary' }, ic('check'), 'Import');
   const close = openDialog('Import theme', [ta, msg, h('button', { class: 'btn small', onclick: () => fileIn.click() }, ic('upload'), 'Load from file…'), fileIn],
     [h('button', { class: 'btn', text: 'Cancel', onclick: () => close() }), ok]);
-  const doImport = (txt) => {
-    const t = parseThemeCode(txt);
-    if (!t) { msg.textContent = 'That doesn’t look like a valid Cloudwave theme code.'; return; }
+  const doImport = async (txt) => {
+    const parsed = parseThemeFile(txt);
+    if (!parsed) { msg.textContent = 'That doesn’t look like a valid Cloudwave theme.'; return; }
     if (S.customThemes.length >= 60) { msg.textContent = 'You have 60 themes already — delete one first.'; return; }
+    const t = parsed.t;
     let name = t.n, k = 2;
     while (S.customThemes.some((x) => x.n === name)) name = `${t.n.slice(0, 34)} (${k++})`;
     t.n = name;
     t.id = newThemeId();
+    t.img = 0;
+    if (parsed.image) {
+      // decoded and re-encoded exactly like a picture you choose yourself
+      ok.disabled = true;
+      msg.textContent = '';
+      try { await uploadThemeImg(t.id, await reencodeImage(parsed.image)); t.img = Date.now(); } catch (e) { ok.disabled = false; msg.textContent = 'The theme’s picture couldn’t be imported: ' + e.message; return; }
+      ok.disabled = false;
+    }
     S.customThemes.push(t);
     saveCustomThemes();
     S.set.theme = 'custom:' + t.id;
@@ -2443,7 +2577,7 @@ function importThemeDialog(body) {
     const f = fileIn.files && fileIn.files[0];
     fileIn.value = '';
     if (!f) return;
-    if (f.size > 16384) { msg.textContent = 'That file is too large to be a theme.'; return; }
+    if (f.size > 16 * 1024 * 1024) { msg.textContent = 'That file is too large to be a theme.'; return; }
     doImport(await f.text());
   };
   setTimeout(() => ta.focus(), 0);
@@ -2451,7 +2585,9 @@ function importThemeDialog(body) {
 function themeEditor(body, existing) {
   const cur = String(S.set.theme);
   const src = existing || (cur.startsWith('custom:') && customThemeById(cur.slice(7))) || (THEMES.find((t) => t.id === cur) || THEMES[0]).base;
-  const draft = sanitizeTheme({ id: existing ? existing.id : undefined, n: existing ? existing.n : 'My theme', m: src.m, r: src.r, c: Object.assign({}, src.c) });
+  const draft = sanitizeTheme({ id: existing ? existing.id : undefined, n: existing ? existing.n : 'My theme', m: src.m, r: src.r, c: Object.assign({}, src.c), img: existing ? existing.img : 0, dim: existing ? existing.dim : 40, blur: existing ? existing.blur : 0 });
+  // undefined = picture unchanged, null = removed, { full, thumb } = new picture (uploaded on Save)
+  let imgChange;
   const close = body.querySelector('.dlg-close');
   body.replaceChildren(...(close ? [close] : []));
 
@@ -2495,17 +2631,61 @@ function themeEditor(body, existing) {
     if (s) { draft.c = Object.assign({}, s.c); draft.m = s.m; draft.r = s.r; syncInputs(); live(); }
     base.value = '';
   };
+  // ---- background picture
+  const imgPrev = h('div', { class: 'ti-prev' });
+  const imgIn = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif', hidden: true });
+  const pickBtn = h('button', { class: 'btn small', onclick: () => imgIn.click() }, ic('upload'), 'Choose picture…');
+  const dropBtn = h('button', { class: 'btn small', onclick: () => { setImg(null); } }, ic('trash'), 'Remove');
+  const dim = h('input', { type: 'range', min: '0', max: '90', step: '1', value: String(draft.dim), class: 'range' });
+  const dimLabel = h('span', { class: 'rlabel', text: draft.dim + '%' });
+  dim.oninput = () => { draft.dim = Math.round(num(dim.value, 0, 90, 40)); dimLabel.textContent = draft.dim + '%'; live(); };
+  const blur = h('input', { type: 'range', min: '0', max: '40', step: '1', value: String(draft.blur), class: 'range' });
+  const blurLabel = h('span', { class: 'rlabel', text: draft.blur + 'px' });
+  blur.oninput = () => { draft.blur = Math.round(num(blur.value, 0, 40, 0)); blurLabel.textContent = draft.blur + 'px'; live(); };
+  const imgOpts = [
+    h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Dim' }), h('span', { text: 'Fades the picture into the background colour so text stays readable.' })), h('div', { class: 'cpair' }, dim, dimLabel)),
+    h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Blur' }), h('span', { text: 'Softens busy pictures.' })), h('div', { class: 'cpair' }, blur, blurLabel)),
+  ];
+  const paintImg = () => {
+    const url = !draft.img ? '' : previewImgUrl || themeImgUrl(draft, 'thumb');
+    imgPrev.style.backgroundImage = url ? `url("${url}")` : '';
+    imgPrev.classList.toggle('empty', !url);
+    dropBtn.hidden = !url;
+    imgOpts.forEach((r) => { r.hidden = !url; });
+    pickBtn.lastChild.textContent = url ? 'Change picture…' : 'Choose picture…';
+  };
+  function setImg(imgs) {
+    if (previewImgUrl) { URL.revokeObjectURL(previewImgUrl); previewImgUrl = ''; }
+    imgChange = imgs;
+    if (imgs) { previewImgUrl = URL.createObjectURL(imgs.full); draft.img = Date.now(); } else draft.img = 0;
+    paintImg(); live();
+  }
+  imgIn.onchange = async () => {
+    const f = imgIn.files && imgIn.files[0];
+    imgIn.value = '';
+    if (!f) return;
+    pickBtn.disabled = true;
+    try { setImg(await reencodeImage(f)); } catch (e) { toast(e.message, true); }
+    pickBtn.disabled = false;
+  };
+
   const save = h('button', { class: 'btn primary' }, ic('check'), existing ? 'Save changes' : 'Save theme');
-  save.onclick = () => {
+  save.onclick = async () => {
     const t = sanitizeTheme(Object.assign({}, draft, { n: cleanThemeName(name.value) || 'My theme' }));
     if (!t) return toast('Some colours are invalid', true);
     const i = S.customThemes.findIndex((x) => x.id === t.id);
-    if (i >= 0) S.customThemes[i] = t;
-    else { if (S.customThemes.length >= 60) return toast('You have 60 themes already — delete one first', true); S.customThemes.push(t); }
+    if (i < 0 && S.customThemes.length >= 60) return toast('You have 60 themes already — delete one first', true);
+    if (imgChange) {
+      save.disabled = true;
+      try { await uploadThemeImg(t.id, imgChange); } catch (e) { save.disabled = false; return toast('Couldn’t save the picture: ' + e.message, true); }
+      save.disabled = false;
+    }
+    if (i >= 0) S.customThemes[i] = t; else S.customThemes.push(t);
     saveCustomThemes();
+    if (imgChange === null) deleteThemeImg(t.id);
     S.set.theme = 'custom:' + t.id;
     saveSettings();
-    previewTheme = null;
+    endThemePreview();
     applyAppearance();
     toast(`Saved “${t.n}”`);
     rerenderAppearance(body);
@@ -2518,8 +2698,13 @@ function themeEditor(body, existing) {
     h('h4', { text: 'Colours' }), ...rows,
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Corner roundness' }), h('span', { text: 'Sharp (0) to very round (24).' })), h('div', { class: 'cpair' }, radius, rlabel)),
     warn,
+    h('h4', { text: 'Background picture' }),
+    h('div', { class: 'row' }, h('div', { class: 'ti-row' }, imgPrev, h('div', { class: 'lbl' }, h('b', { text: 'Your own picture behind the app' }), h('span', { text: 'PNG, JPG, WebP, GIF or AVIF. Shows through glass panels. Stays on this PC unless you share a theme file.' }))),
+      h('div', { class: 'cpair' }, dropBtn, pickBtn, imgIn)),
+    ...imgOpts,
     h('div', { class: 'eq-top' }, cancel, save,
-      h('button', { class: 'btn', onclick: () => shareTheme(Object.assign({}, draft, { n: cleanThemeName(name.value) || draft.n })) }, ic('copy'), 'Share')));
+      h('button', { class: 'btn', onclick: () => shareTheme(Object.assign({}, draft, { n: cleanThemeName(name.value) || draft.n }), imgChange ? imgChange.full : undefined) }, ic('copy'), 'Share')));
+  paintImg();
   live();
   setTimeout(() => name.focus(), 0);
 }

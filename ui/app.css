@@ -81,6 +81,7 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; padding: 0; }
+.row[hidden], .btn[hidden] { display: none; }
 input, select, textarea { font: inherit; color: inherit; }
 img { display: block; }
 .ic { width: 20px; height: 20px; flex: none; fill: currentColor; }
@@ -108,6 +109,12 @@ body.is-playing.focused:not(.no-motion) #ambient .blob { animation-play-state: r
 body.no-motion #ambient .blob { animation: none; }
 body.no-adaptive #ambient .b1 { --c: 255, 90, 31; opacity: .16; }
 body.gated #ambient, body.gated #layout, body.gated #player { visibility: hidden; }
+/* custom theme picture: static, dimmed toward the theme background, optional blur */
+#ambient .bgimg { position: absolute; inset: 0; display: none; overflow: hidden; }
+body.has-bgimg #ambient .bgimg { display: block; }
+#ambient .bgimg i { position: absolute; inset: 0; background: center / cover no-repeat; filter: blur(var(--bgimg-blur, 0px)); transform: scale(var(--bgimg-scale, 1)); }
+#ambient .bgimg::after { content: ''; position: absolute; inset: 0; background: var(--bg); opacity: var(--bgimg-dim, .4); }
+body.has-bgimg #ambient .grain { display: none; }
 
 /* Background / eco: freeze purely decorative loops when the window isn't focused */
 body:not(.focused) .np-title.scroll span, body:not(.focused) .gate-logo, body:not(.focused) .hero-title,
@@ -630,6 +637,12 @@ p.help.err:empty, p.help.warn:empty { display: none; }
 .theme-card .tc-tools button:hover { background: rgba(0,0,0,.8); }
 .theme-card .tc-tools .ic { width: 14px; height: 14px; }
 .cpair { display: flex; align-items: center; gap: 10px; }
+.theme-card .tc-img { position: absolute; inset: 0; border-radius: 10px; background: center / cover no-repeat; opacity: .35; pointer-events: none; }
+.theme-card.has-img > :not(.tc-img) { position: relative; }
+.theme-card.has-img > .tc-tools { position: absolute; }
+.ti-row { display: flex; align-items: center; gap: 14px; min-width: 0; }
+.ti-prev { flex: none; width: 96px; height: 60px; border-radius: var(--radius-sm); background: center / cover no-repeat var(--bg-3); border: 1px solid var(--border); }
+.ti-prev.empty { background-image: repeating-linear-gradient(45deg, transparent 0 6px, var(--bg-3) 6px 12px); }
 .field.hex { width: 96px; font-family: Consolas, monospace; text-transform: lowercase; }
 .field.hex.bad { border-color: #e5484d; }
 .cpick { width: 44px; height: 32px; padding: 0; border: 1px solid var(--border); border-radius: 8px; background: none; cursor: pointer; }

@@ -57,6 +57,7 @@
 ### 🎨 Make it yours
 - **14 built-in themes** (below)
 - **Custom themes**: pick 6 colours, name it, share it as a code
+- **Background pictures**: put your own image behind the app, with dim and blur sliders; share it as a theme file
 - **Custom fonts**: any installed font or your own font file
 - Toggle glass panels, spinning discs, visualizer and background motion
 
@@ -71,6 +72,8 @@
 </p>
 
 Make your own in **Settings → Appearance → Create theme**, then hit **Share** to copy a code your friends can import.
+Add a **background picture** to it in the same editor; to share the picture too, use **Share → Save file with picture**
+and send the `.cwtheme` file.
 
 ## ⚡ Light on your PC
 
@@ -117,6 +120,8 @@ The app is written to `target\release\cloudwave.exe`.
 - Account changes are sent from a hidden soundcloud.com page, like the website does. If SoundCloud asks for a
   security check, the window appears for **you** to complete; Cloudwave never solves or skips it.
 - Everything from SoundCloud is shown as text, never as HTML. Shared theme codes are strictly validated.
+- Background pictures are decoded and re-encoded before they're saved, so only plain pixels are kept (no metadata,
+  no scripts). They stay in `%APPDATA%\Cloudwave\themes` and are only shared when you save a theme file.
 - The Discord status is **off by default** and only talks to the Discord app on your PC.
 
 ## ⚠️ Disclaimer

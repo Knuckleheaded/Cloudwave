@@ -721,6 +721,11 @@ impl State {
                 append_log(&self.dir, &String::from_utf8_lossy(&req.body()[..req.body().len().min(2000)]));
                 json_resp(200, &json!({ "ok": true }))
             }
+            ("GET", "/themeimg") => self.r_themeimg_get(&req),
+            ("POST", "/themeimg") => self.r_themeimg_put(&req),
+            ("DELETE", "/themeimg") => self.r_themeimg_delete(&req),
+            ("POST", "/themeimg/prune") => self.r_themeimg_prune(req.body()),
+            ("POST", "/theme-export") => self.r_theme_export(&req),
             ("GET", "/userfont") => self.r_font_get(),
             ("POST", "/font") => self.r_font_put(req.body()),
             ("DELETE", "/font") => {
@@ -1163,6 +1168,140 @@ impl State {
             Err(_) => err(500, "could not save font"),
         }
     }
+
+    // ---- Custom theme background images ---------------------------------------------------
+    // The UI decodes the user's picture and re-encodes it to WebP/JPEG before upload, which
+    // strips metadata and anything that isn't pixels. Here we only accept those two formats,
+    // under a strictly validated theme id, inside our own data folder.
+
+    /// `themes/<id>.full` or `themes/<id>.thumb`; None for anything that isn't a valid id/kind.
+    fn themeimg_path(&self, req: &Request<Vec<u8>>) -> Option<PathBuf> {
+        let id = query_param(req, "id")?;
+        let kind = query_param(req, "k").unwrap_or_else(|| "full".into());
+        if !theme_id_ok(&id) || !(kind == "full" || kind == "thumb") {
+            return None;
+        }
+        Some(self.dir.join("themes").join(format!("{id}.{kind}")))
+    }
+
+    fn r_themeimg_get(&self, req: &Request<Vec<u8>>) -> Resp {
+        let Some(path) = self.themeimg_path(req) else { return err(400, "bad id") };
+        let Ok(b) = std::fs::read(path) else { return err(404, "no image") };
+        let Some(ct) = theme_img_type(&b) else { return err(404, "no image") };
+        resp(200, ct, b)
+    }
+
+    fn r_themeimg_put(&self, req: &Request<Vec<u8>>) -> Resp {
+        let Some(path) = self.themeimg_path(req) else { return err(400, "bad id") };
+        let body = req.body();
+        if body.len() > 12 << 20 {
+            return err(413, "image too large");
+        }
+        if theme_img_type(body).is_none() {
+            return err(415, "not a WebP/JPEG image");
+        }
+        let _ = std::fs::create_dir_all(self.dir.join("themes"));
+        // own temp name: write_atomic's `<id>.tmp` would be shared by the full image and the thumb
+        let tmp = path.with_extension(format!("{}.tmp", path.extension().and_then(|e| e.to_str()).unwrap_or("img")));
+        match std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, &path)) {
+            Ok(_) => json_resp(200, &json!({ "ok": true })),
+            Err(_) => err(500, "could not save image"),
+        }
+    }
+
+    fn r_themeimg_delete(&self, req: &Request<Vec<u8>>) -> Resp {
+        let Some(id) = query_param(req, "id").filter(|id| theme_id_ok(id)) else { return err(400, "bad id") };
+        for kind in ["full", "thumb"] {
+            let _ = std::fs::remove_file(self.dir.join("themes").join(format!("{id}.{kind}")));
+        }
+        json_resp(200, &json!({ "ok": true }))
+    }
+
+    /// Deletes images of themes that no longer exist. Body: JSON array of theme ids to keep.
+    fn r_themeimg_prune(&self, body: &[u8]) -> Resp {
+        if body.len() > 64 << 10 {
+            return err(413, "too large");
+        }
+        let Ok(keep) = serde_json::from_slice::<Vec<String>>(body) else { return err(400, "bad body") };
+        let Ok(rd) = std::fs::read_dir(self.dir.join("themes")) else { return json_resp(200, &json!({ "removed": 0 })) };
+        let mut removed = 0;
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let id = name.split('.').next().unwrap_or("");
+            // skip anything written in the last 10 minutes: it may belong to a theme being saved now
+            let fresh = e.metadata().and_then(|m| m.modified()).map(|t| t.elapsed().map(|d| d.as_secs() < 600).unwrap_or(true)).unwrap_or(true);
+            if !fresh && !keep.iter().any(|k| k == id) && e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                if std::fs::remove_file(e.path()).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        json_resp(200, &json!({ "removed": removed }))
+    }
+
+    /// Saves a `.cwtheme` file to the user's Downloads folder and shows it in Explorer.
+    /// The name is reduced to safe characters and the body must be a Cloudwave theme JSON.
+    fn r_theme_export(&self, req: &Request<Vec<u8>>) -> Resp {
+        let body = req.body();
+        if body.len() > 16 << 20 {
+            return err(413, "theme file too large");
+        }
+        let ok = serde_json::from_slice::<Value>(body).ok().map(|v| v.get("cloudwaveTheme").map(|t| t.is_object()).unwrap_or(false)).unwrap_or(false);
+        if !ok {
+            return err(400, "not a theme");
+        }
+        let name = safe_file_stem(&query_param(req, "name").unwrap_or_default());
+        let Some(dir) = downloads_dir() else { return err(500, "Downloads folder not found") };
+        let mut path = dir.join(format!("{name}.cwtheme"));
+        let mut n = 2;
+        while path.exists() && n < 1000 {
+            path = dir.join(format!("{name} ({n}).cwtheme"));
+            n += 1;
+        }
+        if std::fs::write(&path, body).is_err() {
+            return err(500, "could not save the file");
+        }
+        reveal_in_explorer(&path);
+        json_resp(200, &json!({ "ok": true, "file": path.file_name().map(|f| f.to_string_lossy().into_owned()) }))
+    }
+}
+
+/// Same rule as the UI's theme ids: 4–16 lowercase letters/digits.
+fn theme_id_ok(id: &str) -> bool {
+    (4..=16).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+fn theme_img_type(b: &[u8]) -> Option<&'static str> {
+    if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if b.len() >= 3 && b[..3] == [0xFF, 0xD8, 0xFF] {
+        Some("image/jpeg")
+    } else {
+        None
+    }
+}
+
+/// Letters, digits, space, dash and underscore only; never empty, never a reserved device name.
+fn safe_file_stem(s: &str) -> String {
+    let cleaned: String = s.chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')).take(40).collect();
+    let cleaned = cleaned.trim().to_string();
+    let reserved = ["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"];
+    if cleaned.is_empty() || reserved.iter().any(|r| r.eq_ignore_ascii_case(&cleaned)) {
+        "Cloudwave theme".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn downloads_dir() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("USERPROFILE")?);
+    [home.join("Downloads"), home.join("Desktop"), home].into_iter().find(|p| p.is_dir())
+}
+
+fn reveal_in_explorer(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    // The path is built by us from a sanitized name (no quotes), so it is safe to quote raw.
+    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
 }
 
 /// Appends one sanitized line to ui.log (capped at 256 KB).
@@ -1185,5 +1324,27 @@ fn font_type(b: &[u8]) -> Option<&'static str> {
         b"wOFF" => Some("font/woff"),
         b"wOF2" => Some("font/woff2"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_image_inputs_are_validated() {
+        assert!(theme_id_ok("ab12cd"));
+        for bad in ["", "abc", "AB12", "ab/12", "..\\x1", "a b c d", "abcdefghijklmnopq", "ab12\u{0}"] {
+            assert!(!theme_id_ok(bad), "{bad:?}");
+        }
+        assert_eq!(theme_img_type(b"RIFF\x10\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(theme_img_type(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(theme_img_type(b"<svg onload=x>"), None);
+        assert_eq!(theme_img_type(b"\x89PNG\r\n\x1a\n"), None);
+        assert_eq!(safe_file_stem("Toxic Lime"), "Toxic Lime");
+        assert_eq!(safe_file_stem("..\\..\\Windows\\evil\".exe"), "Windowsevilexe");
+        assert_eq!(safe_file_stem("con"), "Cloudwave theme");
+        assert_eq!(safe_file_stem("  "), "Cloudwave theme");
+        assert_eq!(safe_file_stem(&"x".repeat(100)).len(), 40);
     }
 }
