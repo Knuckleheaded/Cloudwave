@@ -1883,9 +1883,25 @@ const VIEWS = {
     const sync = pid
       ? h('button', { class: 'pill ok', title: 'Open the private playlist on SoundCloud', onclick: async () => { try { const p = await api('/playlists/' + Number(pid)); if (p && p.permalink_url) sendIpc('open:' + p.permalink_url); } catch (e) { toast(e.message, true); } } }, ic('lock'), 'Synced · private on SoundCloud')
       : h('span', { class: 'pill' }, ic('lock'), 'Private playlist is created on your first rating');
+    // duplicates that sync merged are left on SoundCloud until you choose to delete them
+    const dupes = (S.retiredPl || []).length;
+    const cleanup = dupes ? h('button', { class: 'pill', title: 'Their songs are already in your rating playlists', onclick: async (e) => {
+      const btn = e.currentTarget;
+      if (!(await confirmDialog(`Delete ${dupes} old duplicate playlist${dupes === 1 ? '' : 's'}?`, `Every song in ${dupes === 1 ? 'it' : 'them'} is already in your rating playlists. This deletes ${dupes === 1 ? 'it' : 'them'} on SoundCloud and can't be undone.`, 'Delete', true))) return;
+      btn.disabled = true;
+      let done = 0;
+      // queued behind rating sync/edits so a sync result can't overwrite the new list
+      await (rateChain = rateChain.then(async () => {
+        for (const id of [...S.retiredPl]) {
+          try { const r = await post('/ratings/retired/delete', { id: Number(id) }); S.retiredPl = r.retired || []; done++; } catch (err) { toast(err.message, true); break; }
+        }
+      }));
+      if (done) toast(`Deleted ${done} duplicate playlist${done === 1 ? '' : 's'} on SoundCloud`);
+      if (S.retiredPl.length) btn.disabled = false; else btn.remove();
+    } }, ic('trash'), `${dupes} old duplicate${dupes === 1 ? '' : 's'} on SoundCloud`) : null;
     el.replaceChildren(
       heroEl({ artNode: ratedArt(n, 'hero-art'), type: ['Auto-sorted playlist'], title: `${n}-Star`, sub: [starsEl(() => n, null, 'big'), `${tracks.length} songs · ${fmtTotal(tracks)}`] }),
-      actionsEl(tracks, ctx, [sync]),
+      actionsEl(tracks, ctx, [sync, cleanup].filter(Boolean)),
       trackList(tracks, ctx, null, { date: 'Released' }));
     maybeAutoplay(tracks, ctx);
   },

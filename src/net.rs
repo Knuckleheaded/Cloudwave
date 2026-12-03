@@ -780,6 +780,64 @@ impl State {
         })
     }
 
+    /// Deletes an old duplicate rating playlist on SoundCloud. Only playlists that sync has
+    /// already merged and retired qualify, and only once every song in them is rated here
+    /// (so nothing in it can be lost).
+    fn delete_retired(&self, body: &[u8]) -> Resp {
+        #[derive(Deserialize)]
+        struct R {
+            id: u64,
+        }
+        if body.len() > 1024 {
+            return err(413, "too large");
+        }
+        let Ok(R { id: pid }) = serde_json::from_slice::<R>(body) else { return err(400, "bad request") };
+        let Some(uid) = self.my_id() else { return err(401, "not_logged_in") };
+        let _g = self.rate_lock.lock().unwrap();
+        let mut file = self.load_ratings();
+        let mut ur = file.users.get(&uid.to_string()).cloned().unwrap_or_default();
+        if !ur.retired.contains(&pid) || ur.playlists.values().any(|&p| p == pid) {
+            return err(403, "Only old duplicate rating playlists can be deleted");
+        }
+        let path = format!("/playlists/{pid}");
+        let (s, b) = match self.api_call("GET", &path, None) {
+            Ok(r) => r,
+            Err(e) => return err(502, &e),
+        };
+        if s == 404 {
+            // already gone on SoundCloud
+            ur.retired.remove(&pid);
+            file.users.insert(uid.to_string(), ur.clone());
+            self.save_ratings(&file);
+            return json_resp(200, &json!({ "ok": true, "retired": ur.retired }));
+        }
+        if s != 200 {
+            return err(502, &self.api_failure("GET", &path, s, &b));
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&b) else { return err(502, "invalid JSON") };
+        let owner = v.get("user_id").and_then(|x| x.as_u64()).or_else(|| v.pointer("/user/id").and_then(|x| x.as_u64()));
+        let is_rating = v.get("title").and_then(|t| t.as_str()).and_then(rating_title_stars).is_some();
+        if owner != Some(uid) || !is_rating {
+            return err(403, "Only old duplicate rating playlists can be deleted");
+        }
+        let Some(tracks) = v.get("tracks").and_then(|t| t.as_array()) else { return err(502, "SoundCloud didn't return the playlist's songs") };
+        let ids: Option<Vec<u64>> = tracks.iter().map(|t| t.get("id").and_then(|i| i.as_u64())).collect();
+        let Some(ids) = ids else { return err(502, "SoundCloud didn't return the playlist's songs") };
+        if ids.iter().any(|id| !ur.ratings.contains_key(&id.to_string())) {
+            return err(409, "Some songs in it aren't rated here yet; sync ratings first");
+        }
+        match self.api_call("DELETE", &path, None) {
+            Ok((s, _)) if (200..300).contains(&s) || s == 404 => {
+                ur.retired.remove(&pid);
+                file.users.insert(uid.to_string(), ur.clone());
+                self.save_ratings(&file);
+                json_resp(200, &json!({ "ok": true, "retired": ur.retired }))
+            }
+            Ok((s, b)) => err(502, &self.api_failure("DELETE", &path, s, &b)),
+            Err(e) => err(502, &e),
+        }
+    }
+
     fn remove_from_rating_playlist(&self, ur: &mut UserRatings, stars: u8, tid: u64) -> Result<(), String> {
         let key = stars.to_string();
         if let Some(&pid) = ur.playlists.get(&key) {
@@ -888,6 +946,7 @@ impl State {
                 let v = self.sync_ratings();
                 json_resp(if v.get("error").is_some() { 502 } else { 200 }, &v)
             }
+            ("POST", "/ratings/retired/delete") => self.delete_retired(req.body()),
             ("POST", "/rate") => self.r_rate(req.body()),
             ("POST", "/pl/create") => self.r_pl("create", req.body()),
             ("POST", "/pl/add") => self.r_pl("add", req.body()),
