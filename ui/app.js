@@ -1065,15 +1065,11 @@ function rankTranscodings(t) {
   cands.sort((a, b) => { for (let i = 0; i < 4; i++) if (a[0][i] !== b[0][i]) return b[0][i] - a[0][i]; return 0; });
   return cands.map((c) => c[1]);
 }
-// Songs uploaded since SoundCloud's new streaming pipeline come with adaptive (abr) streams and,
-// without Go+, only a 96 kbps AAC stream; the label says so, so lower quality isn't a surprise.
-const isNewUpload = (t) => ((t && t.media && t.media.transcodings) || []).some((x) => x && isAbr(x));
-function qualityLabel(tc, t) {
+function qualityLabel(tc) {
   if (tc.snipped) return 'Preview · 30s';
   const pre = String(tc.preset || ''), m = /(aac|mp3|opus)_(\d+)k/i.exec(pre);
-  const label = m ? `${m[1].toUpperCase()} ${m[2]} kbps` : /mp3/.test(pre) ? 'MP3 128 kbps' : /opus/.test(pre) ? 'Opus 64 kbps'
+  return m ? `${m[1].toUpperCase()} ${m[2]} kbps` : /mp3/.test(pre) ? 'MP3 128 kbps' : /opus/.test(pre) ? 'Opus 64 kbps'
     : (tc.format.mime_type || '').split(';')[0].replace('audio/', '').toUpperCase();
-  return isNewUpload(t) ? label + ' (NEW UPLOAD)' : label;
 }
 function setLoading(on) { P.loading = on; $('#btn-play').classList.toggle('loading', on); }
 
@@ -1107,8 +1103,7 @@ async function loadTrack(t, autoplay = true, startAt = 0) {
     if (id !== P.loadId) return;
     if (!tc) throw lastErr || new Error('no playable stream');
     const q = $('#pl-quality');
-    q.textContent = qualityLabel(tc, full);
-    q.title = isNewUpload(full) ? 'Newer SoundCloud uploads only come in AAC 96 kbps unless you have Go+' : '';
+    q.textContent = qualityLabel(tc);
     q.classList.toggle('preview', !!tc.snipped);
     if (info.kind === 'progressive') audio.src = '/media?u=' + enc(info.url);
     else {
