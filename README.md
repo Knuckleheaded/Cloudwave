@@ -92,14 +92,19 @@ Grab **`Cloudwave.exe`** from [Releases](../../releases). It's a single portable
 From v1.3.0 on, Cloudwave tells you when a new version is out, shows what changed, and can update itself with one
 click (or later, if you prefer). You can turn the check off in **Settings → About & privacy**.
 
-### 🔏 Code signing
+### 🔏 Is it safe to run?
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by
-[SignPath Foundation](https://signpath.org/).
+Releases aren't code-signed, so Windows SmartScreen may warn the first time: click **More info → Run anyway**.
 
-> Cloudwave has applied to the SignPath Foundation's open-source program. Until it's approved, releases are unsigned,
-> so Windows SmartScreen may warn: click **More info → Run anyway**. Every release is built from this repository by
-> [GitHub Actions](.github/workflows/release.yml), and its SHA-256 fingerprint is listed in the release notes.
+Every release is built from this repository by [GitHub Actions](.github/workflows/release.yml), never on someone's
+PC, and the release notes list the exe's SHA-256 fingerprint. To check your download matches, run this in PowerShell
+and compare the result with the release notes:
+
+```powershell
+(Get-FileHash .\Cloudwave.exe -Algorithm SHA256).Hash
+```
+
+The built-in updater does this check for you before it installs anything.
 
 ## 🛠 Build from source
 

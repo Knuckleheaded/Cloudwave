@@ -5,9 +5,7 @@
 #  - Push a tag like v1.2.0: also publishes (or updates) the GitHub release for that tag with the
 #    exe attached. The tag must match the version in Cargo.toml.
 #
-# Code signing (SignPath): switched off until the repository variable SIGNPATH_ORGANIZATION_ID is
-# set (Settings → Secrets and variables → Actions → Variables), together with the secret
-# SIGNPATH_API_TOKEN. Then every build is signed before it is published.
+# Releases aren't code-signed; each one lists the exe's SHA-256 so downloads can be checked.
 name: Build
 
 on:
@@ -28,7 +26,6 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: write # create the release (only used on tag pushes)
-      actions: read   # lets SignPath read the build artifact
     env:
       CARGO_TERM_COLOR: always
       TAG: ${{ github.ref_name }}
@@ -76,37 +73,6 @@ jobs:
           Copy-Item target/release/cloudwave.exe out/Cloudwave.exe
           (Get-Item out/Cloudwave.exe).VersionInfo | Format-List FileVersion, ProductVersion
 
-      - name: Upload the unsigned exe
-        id: unsigned
-        uses: actions/upload-artifact@v7
-        with:
-          name: Cloudwave-unsigned
-          path: out/Cloudwave.exe
-          retention-days: 30
-          if-no-files-found: error
-
-      # ---- Code signing (runs only once SignPath is set up) -----------------------------------
-      - name: Sign with SignPath
-        if: vars.SIGNPATH_ORGANIZATION_ID != ''
-        uses: signpath/github-action-submit-signing-request@v1
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'Cloudwave' }}
-          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
-          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
-          wait-for-completion: true
-          output-artifact-directory: signed
-
-      - name: Use the signed exe
-        if: vars.SIGNPATH_ORGANIZATION_ID != ''
-        shell: pwsh
-        run: |
-          Copy-Item signed/Cloudwave.exe out/Cloudwave.exe -Force
-          $sig = Get-AuthenticodeSignature out/Cloudwave.exe
-          if ($sig.Status -ne 'Valid') { throw "Signature check failed: $($sig.Status) $($sig.StatusMessage)" }
-          "Signed by: $($sig.SignerCertificate.Subject)"
-
       - name: Fingerprint
         shell: pwsh
         run: |
@@ -114,7 +80,7 @@ jobs:
           "SHA-256: $hash"
           "HASH=$hash" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
-      - name: Upload the final exe
+      - name: Upload the exe
         uses: actions/upload-artifact@v7
         with:
           name: Cloudwave
@@ -128,12 +94,10 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SIGNED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
         run: |
           $notes = "release-notes/$env:TAG.md"
           $body = if (Test-Path $notes) { Get-Content $notes -Raw } else { "Cloudwave $env:TAG" }
           $body = $body.TrimEnd() + "`n`nSHA-256: ``$env:HASH``"
-          if ($env:SIGNED -eq 'true') { $body += "`n`nFree code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)." }
           $body += "`n`n<sub>Built by GitHub Actions from commit $env:GITHUB_SHA.</sub>`n"
           Set-Content -Path notes.md -Value $body -Encoding utf8
           gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
