@@ -1019,12 +1019,17 @@ function streamKbps(x) {
   if (/opus/i.test(pre)) return 64;
   return 128; // mp3_0_0 / mp3_1_0 and unknowns
 }
-function pickTranscoding(t) {
+// SoundCloud's adaptive-bitrate streams ("abr_sq", "abr_hq"; a playlist of other streams) can't
+// be resolved by web clients (they answer 404), so they're only ever a last resort.
+const isAbr = (x) => /^abr_/i.test(String(x.preset || '')) || /mpegurl/i.test((x.format && x.format.mime_type) || '');
+// Every playable stream, best first. Playback tries them in order until one resolves.
+function rankTranscodings(t) {
   const list = ((t.media && t.media.transcodings) || []).filter((x) => x && x.url && x.format);
   const mode = QUALITY[S.set.quality] ? S.set.quality : 'best';
   const proto = (x) => {
     const p = x.format.protocol || '', m = x.format.mime_type || '';
     if (/encrypted/i.test(p)) return -1;
+    if (isAbr(x)) return 0;
     if (p === 'hls' && /mp4/.test(m) && mseOK(m)) return 4;
     if (p === 'hls' && /mpeg/.test(m) && mseOK('audio/mpeg')) return 3;
     if (p === 'progressive') return 2;
@@ -1032,11 +1037,12 @@ function pickTranscoding(t) {
     return -1;
   };
   const pref = (k) => (mode === 'saver' ? -k : mode === 'standard' ? (k <= 160 ? 1000 + k : -k) : k);
-  // full track over 30 s preview, then the quality preference, then the most reliable protocol
-  const rank = (x) => [x.snipped ? 0 : 1, pref(streamKbps(x)), proto(x)];
+  // full track over 30 s preview, real streams over adaptive ones, then the quality preference,
+  // then the most reliable protocol
+  const rank = (x) => [x.snipped ? 0 : 1, isAbr(x) ? 0 : 1, pref(streamKbps(x)), proto(x)];
   const cands = list.filter((x) => proto(x) >= 0).map((x) => [rank(x), x]);
-  cands.sort((a, b) => { for (let i = 0; i < 3; i++) if (a[0][i] !== b[0][i]) return b[0][i] - a[0][i]; return 0; });
-  return cands.length ? cands[0][1] : null;
+  cands.sort((a, b) => { for (let i = 0; i < 4; i++) if (a[0][i] !== b[0][i]) return b[0][i] - a[0][i]; return 0; });
+  return cands.map((c) => c[1]);
 }
 function qualityLabel(tc) {
   if (tc.snipped) return 'Preview · 30s';
@@ -1067,10 +1073,16 @@ async function loadTrack(t, autoplay = true, startAt = 0) {
       if (f) { Object.assign(t, f); full = t; }
     }
     if (id !== P.loadId) return;
-    const tc = pickTranscoding(full);
-    if (!tc) throw new Error(full.policy === 'BLOCK' ? 'not available in your region' : 'no playable stream');
-    const info = await post('/resolve', { u: tc.url, a: full.track_authorization || '', p: tc.format.protocol });
+    const cands = rankTranscodings(full);
+    if (!cands.length) throw new Error(full.policy === 'BLOCK' ? 'not available in your region' : 'no playable stream');
+    // If SoundCloud refuses one stream, fall back to the next best instead of skipping the song.
+    let tc = null, info = null, lastErr = null;
+    for (const c of cands.slice(0, 4)) {
+      try { info = await post('/resolve', { u: c.url, a: full.track_authorization || '', p: c.format.protocol }); tc = c; break; } catch (e) { lastErr = e; }
+      if (id !== P.loadId) return;
+    }
     if (id !== P.loadId) return;
+    if (!tc) throw lastErr || new Error('no playable stream');
     const q = $('#pl-quality');
     q.textContent = qualityLabel(tc);
     q.classList.toggle('preview', !!tc.snipped);
