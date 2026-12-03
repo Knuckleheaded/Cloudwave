@@ -3,6 +3,8 @@ name = "cloudwave"
 version = "1.1.0"
 edition = "2021"
 description = "A fancy desktop SoundCloud client"
+license = "MIT"
+repository = "https://github.com/Knuckleheaded/Cloudwave"
 
 [dependencies]
 wry = "0.58"

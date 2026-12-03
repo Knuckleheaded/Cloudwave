@@ -7,6 +7,7 @@
   <img alt="Windows" src="https://img.shields.io/badge/Windows-10%20%7C%2011-c04cfd?style=for-the-badge&logo=windows&logoColor=white&labelColor=1a1a24">
   <img alt="WebView2" src="https://img.shields.io/badge/WebView2-UI-3b82f6?style=for-the-badge&logo=microsoftedge&logoColor=white&labelColor=1a1a24">
   <img alt="SoundCloud" src="https://img.shields.io/badge/SoundCloud-client-ff2e93?style=for-the-badge&logo=soundcloud&logoColor=white&labelColor=1a1a24">
+  <img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-9dff00?style=for-the-badge&labelColor=1a1a24">
 </p>
 
 <p align="center">
@@ -123,6 +124,10 @@ The app is written to `target\release\cloudwave.exe`.
 - Background pictures are decoded and re-encoded before they're saved, so only plain pixels are kept (no metadata,
   no scripts). They stay in `%APPDATA%\Cloudwave\themes` and are only shared when you save a theme file.
 - The Discord status is **off by default** and only talks to the Discord app on your PC.
+
+## 📄 License
+
+Cloudwave is open source under the [MIT License](LICENSE).
 
 ## ⚠️ Disclaimer
 
