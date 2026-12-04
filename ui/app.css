@@ -737,7 +737,12 @@ p.help.err:empty, p.help.warn:empty { display: none; }
 .field.hex.bad { border-color: #e5484d; }
 .cpick { width: 44px; height: 32px; padding: 0; border: 1px solid var(--border); border-radius: 8px; background: none; cursor: pointer; }
 .cpick::-webkit-color-swatch-wrapper { padding: 3px; }
-.cpick::-webkit-color-swatch { border: 0; border-radius: 5px; }
+.cpick::-webkit-color-swatch { border: 0; border-radius: 5px; opacity: var(--op, 1); }
+/* checkerboard behind the swatch shows the colour's opacity */
+.cpick { background: repeating-conic-gradient(color-mix(in srgb, var(--fg) 22%, transparent) 0 25%, transparent 0 50%) 50% / 10px 10px; }
+.apair { display: flex; align-items: center; gap: 8px; }
+.apair.none { width: 138px; }
+.range.alpha { width: 90px; }
 .range { width: 180px; accent-color: var(--accent); }
 .rlabel { width: 40px; text-align: right; color: var(--fg-dim); font-variant-numeric: tabular-nums; }
 

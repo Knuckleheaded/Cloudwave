@@ -250,8 +250,12 @@ const THEMES = [
 // ---- Custom themes -------------------------------------------------------------------------
 // A custom theme is just 6 colours + light/dark + corner radius. Every value is validated
 // (strict #rrggbb hex, clamped numbers, cleaned name) so a shared theme code can't inject CSS.
-const THEME_COLORS = [['bg', 'Background', 'Behind everything'], ['surface', 'Panels', 'Sidebar, menus, dialogs'], ['text', 'Text', 'Main text colour'], ['accent', 'Accent', 'Buttons, highlights, progress'], ['accent2', 'Accent 2', 'Second gradient colour'], ['star', 'Stars', 'Your star ratings']];
+const THEME_COLORS = [['bg', 'Background', 'Behind everything'], ['surface', 'Panels', 'Sidebar, menus, dialogs (opacity: the main panels; menus stay solid)'], ['text', 'Text', 'Main text colour'], ['accent', 'Accent', 'Buttons, highlights, progress'], ['accent2', 'Accent 2', 'Second gradient colour'], ['star', 'Stars', 'Your star ratings']];
 const hexOk = (s) => typeof s === 'string' && /^#[0-9a-f]{6}$/i.test(s);
+// Opacity per colour in % (key → lowest allowed). Kept apart from the hex so older Cloudwave
+// versions still import the theme (they just ignore it). The background has nothing behind it, so
+// it has none; text keeps at least 30% so the editor itself stays readable.
+const THEME_ALPHA = { surface: 0, text: 30, accent: 0, accent2: 0, star: 0 };
 const cleanThemeName = (s) => (typeof s === 'string' ? s.replace(/[\u0000-\u001f\u007f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 40) : '');
 const newThemeId = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => (b % 36).toString(36)).join('');
 function sanitizeTheme(t) {
@@ -262,7 +266,10 @@ function sanitizeTheme(t) {
   out.img = Math.round(num(t.img, 0, 9e15, 0));
   out.dim = Math.round(num(t.dim, 0, 90, 40));
   out.blur = Math.round(num(t.blur, 0, 40, 0));
-  out.pan = Math.round(num(t.pan, 10, 95, 50)); // panel opacity (%) while a picture is shown
+  out.pan = Math.round(num(t.pan, 0, 100, 50)); // panel opacity (%) while a picture is shown
+  const a = t.a && typeof t.a === 'object' ? t.a : {};
+  out.a = {};
+  for (const k in THEME_ALPHA) out.a[k] = typeof a[k] === 'number' ? Math.round(num(a[k], THEME_ALPHA[k], 100, 100)) : 100;
   return out;
 }
 
@@ -329,16 +336,20 @@ const rgbHex = (a) => '#' + a.map((v) => Math.round(clamp(v, 0, 255)).toString(1
 const mixHex = (a, b, t) => { const x = hexRgb(a), y = hexRgb(b); return rgbHex(x.map((v, i) => v + (y[i] - v) * t)); };
 const rgba = (hx, a) => `rgba(${hexRgb(hx).join(', ')}, ${a})`;
 const luminance = (hx) => { const [r, g, b] = hexRgb(hx).map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+// 0..1 opacity of a theme colour (themes from before opacity existed are fully opaque)
+const themeOp = (t, k) => (t.a && typeof t.a[k] === 'number' ? t.a[k] / 100 : 1);
+const withOp = (hx, o) => (o >= 1 ? hx : rgba(hx, +o.toFixed(3)));
 function themeVars(t) {
-  const c = t.c, light = t.m === 'light';
+  const c = t.c, light = t.m === 'light', op = (k) => themeOp(t, k);
   const onAccent = luminance(c.accent) > 0.42 ? '#0b0b10' : '#ffffff';
   return {
-    '--bg': c.bg, '--solid': c.surface, '--bg-2': rgba(c.surface, light ? 0.86 : 0.82),
+    // --solid (menus, dialogs, popups) stays opaque so they're readable over whatever is behind
+    '--bg': c.bg, '--solid': c.surface, '--bg-2': withOp(c.surface, (light ? 0.86 : 0.82) * op('surface')),
     '--bg-3': rgba(c.text, light ? 0.08 : 0.06), '--bg-4': rgba(c.text, light ? 0.16 : 0.11),
-    '--fg': c.text, '--fg-dim': mixHex(c.text, c.bg, 0.3), '--fg-mute': mixHex(c.text, c.bg, 0.55),
-    '--accent': c.accent, '--accent-2': c.accent2, '--accent-fg': onAccent, '--check-fg': onAccent,
+    '--fg': withOp(c.text, op('text')), '--fg-dim': withOp(mixHex(c.text, c.bg, 0.3), op('text')), '--fg-mute': withOp(mixHex(c.text, c.bg, 0.55), op('text')),
+    '--accent': withOp(c.accent, op('accent')), '--accent-2': withOp(c.accent2, op('accent2')), '--accent-fg': onAccent, '--check-fg': onAccent,
     '--ok': light ? '#1f9d55' : '#1ed760', '--border': rgba(c.text, light ? 0.12 : 0.08),
-    '--star': c.star, '--star-glow': rgba(c.star, 0.8), '--star-off': rgba(c.text, 0.16),
+    '--star': withOp(c.star, op('star')), '--star-glow': withOp(c.star, 0.8 * op('star')), '--star-off': rgba(c.text, 0.16),
     '--radius': t.r + 'px', '--radius-sm': Math.round(t.r * 0.6) + 'px',
   };
 }
@@ -347,7 +358,8 @@ const customThemeById = (id) => (S.customThemes || []).find((t) => t.id === id) 
 const saveCustomThemes = () => store.set('cw.themes', S.customThemes);
 const THEME_PREFIX = 'cloudwave-theme:';
 function themeCode(t) {
-  const bytes = new TextEncoder().encode(JSON.stringify({ v: 1, n: t.n, m: t.m, r: t.r, c: t.c }));
+  const seeThrough = t.a && Object.values(t.a).some((v) => v < 100); // keep plain codes short
+  const bytes = new TextEncoder().encode(JSON.stringify(Object.assign({ v: 1, n: t.n, m: t.m, r: t.r, c: t.c }, seeThrough ? { a: t.a } : null)));
   let bin = '';
   bytes.forEach((b) => { bin += String.fromCharCode(b); });
   return THEME_PREFIX + btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -365,7 +377,7 @@ function parseThemeCode(s) {
     } else j = JSON.parse(s);
   } catch { return null; }
   if (j && j.cloudwaveTheme) j = j.cloudwaveTheme;
-  return j ? sanitizeTheme({ n: j.n, m: j.m, r: j.r, c: j.c, dim: j.dim, blur: j.blur, pan: j.pan }) : null;
+  return j ? sanitizeTheme({ n: j.n, m: j.m, r: j.r, c: j.c, a: j.a, dim: j.dim, blur: j.blur, pan: j.pan }) : null;
 }
 // A .cwtheme file: { cloudwaveTheme: {…}, image?: "data:image/webp;base64,…" }. Anything else → code.
 function parseThemeFile(txt) {
@@ -376,7 +388,7 @@ function parseThemeFile(txt) {
     return t ? { t, image: null } : null;
   }
   const c = j.cloudwaveTheme;
-  const t = sanitizeTheme({ n: c.n, m: c.m, r: c.r, c: c.c, dim: c.dim, blur: c.blur, pan: c.pan });
+  const t = sanitizeTheme({ n: c.n, m: c.m, r: c.r, c: c.c, a: c.a, dim: c.dim, blur: c.blur, pan: c.pan });
   if (!t) return null;
   if (j.image == null) return { t, image: null };
   const image = dataUrlToBlob(j.image);
@@ -462,7 +474,7 @@ function setBgImage(url, t) {
     st.setProperty('--bgimg-dim', String(t.dim / 100));
     st.setProperty('--bgimg-blur', t.blur + 'px');
     st.setProperty('--bgimg-scale', String(1 + t.blur / 250)); // hide the soft edges blur leaves
-    st.setProperty('--panel-a', t.pan + '%');
+    st.setProperty('--panel-a', +(t.pan * themeOp(t, 'surface')).toFixed(2) + '%');
   }
   if (url === bgImgShown) return;
   bgImgShown = url;
@@ -2829,7 +2841,7 @@ function shareTheme(t, imgBlob) {
   file.onclick = async () => {
     file.disabled = true;
     try {
-      const out = { cloudwaveTheme: { v: 1, n: t.n, m: t.m, r: t.r, c: t.c, dim: t.dim, blur: t.blur, pan: t.pan } };
+      const out = { cloudwaveTheme: { v: 1, n: t.n, m: t.m, r: t.r, c: t.c, a: t.a, dim: t.dim, blur: t.blur, pan: t.pan } };
       if (t.img) {
         let b = imgBlob;
         if (!b) { const r = await fetch(themeImgUrl(t)); if (!r.ok) throw new Error('picture not found'); b = await r.blob(); }
@@ -2895,7 +2907,7 @@ function importThemeDialog(body) {
 function themeEditor(body, existing) {
   const cur = String(S.set.theme);
   const src = existing || (cur.startsWith('custom:') && customThemeById(cur.slice(7))) || (THEMES.find((t) => t.id === cur) || THEMES[0]).base;
-  const draft = sanitizeTheme({ id: existing ? existing.id : undefined, n: existing ? existing.n : 'My theme', m: src.m, r: src.r, c: Object.assign({}, src.c), img: existing ? existing.img : 0, dim: existing ? existing.dim : 40, blur: existing ? existing.blur : 0, pan: existing ? existing.pan : 50 });
+  const draft = sanitizeTheme({ id: existing ? existing.id : undefined, n: existing ? existing.n : 'My theme', m: src.m, r: src.r, c: Object.assign({}, src.c), a: Object.assign({}, src.a), img: existing ? existing.img : 0, dim: existing ? existing.dim : 40, blur: existing ? existing.blur : 0, pan: existing ? existing.pan : 50 });
   // undefined = picture unchanged, null = removed, { full, thumb } = new picture (uploaded on Save)
   let imgChange;
   const close = body.querySelector('.dlg-close');
@@ -2918,19 +2930,30 @@ function themeEditor(body, existing) {
   radius.oninput = () => { draft.r = Math.round(num(radius.value, 0, 24, 14)); rlabel.textContent = draft.r + 'px'; live(); };
   const inputs = {};
   const rows = THEME_COLORS.map(([k, label, sub]) => {
+    const hasA = k in THEME_ALPHA;
     const pick = h('input', { type: 'color', class: 'cpick', value: draft.c[k], title: label });
-    const hex = h('input', { class: 'field hex', value: draft.c[k], maxlength: '7', spellcheck: 'false' });
+    const hex = h('input', { class: 'field hex', value: draft.c[k], maxlength: hasA ? '9' : '7', spellcheck: 'false', title: hasA ? '#rrggbb, or #rrggbbaa with opacity' : '#rrggbb' });
+    const alpha = hasA ? h('input', { type: 'range', min: String(THEME_ALPHA[k]), max: '100', step: '1', value: String(draft.a[k]), class: 'range alpha', title: 'Opacity' }) : null;
+    const aLabel = hasA ? h('span', { class: 'rlabel' }) : null;
+    const paintA = () => { if (!hasA) return; aLabel.textContent = draft.a[k] + '%'; pick.style.setProperty('--op', String(draft.a[k] / 100)); };
+    const setA = (v) => { draft.a[k] = Math.round(num(v, THEME_ALPHA[k], 100, 100)); alpha.value = String(draft.a[k]); paintA(); };
     pick.oninput = () => { draft.c[k] = pick.value.toLowerCase(); hex.value = draft.c[k]; hex.classList.remove('bad'); live(); };
     hex.oninput = () => {
       let v = hex.value.trim();
       if (!v.startsWith('#')) v = '#' + v;
+      const m8 = hasA && /^(#[0-9a-f]{6})([0-9a-f]{2})$/i.exec(v); // pasted #rrggbbaa → colour + opacity
+      if (m8) { setA((parseInt(m8[2], 16) / 255) * 100); v = m8[1]; }
       if (hexOk(v)) { draft.c[k] = v.toLowerCase(); pick.value = draft.c[k]; hex.classList.remove('bad'); live(); } else hex.classList.add('bad');
     };
-    inputs[k] = { pick, hex };
-    return h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: label }), h('span', { text: sub })), h('div', { class: 'cpair' }, hex, pick));
+    hex.onchange = () => { if (!hex.classList.contains('bad')) hex.value = draft.c[k]; };
+    if (hasA) alpha.oninput = () => { setA(alpha.value); live(); };
+    paintA();
+    inputs[k] = { pick, hex, paintA, setA };
+    return h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: label }), h('span', { text: sub })),
+      h('div', { class: 'cpair' }, hex, pick, hasA ? h('span', { class: 'apair', title: 'Opacity' }, alpha, aLabel) : h('span', { class: 'apair none', title: 'Nothing is behind the background, so it has no opacity' })));
   });
   const syncInputs = () => {
-    for (const [k] of THEME_COLORS) { inputs[k].pick.value = draft.c[k]; inputs[k].hex.value = draft.c[k]; inputs[k].hex.classList.remove('bad'); }
+    for (const [k] of THEME_COLORS) { inputs[k].pick.value = draft.c[k]; inputs[k].hex.value = draft.c[k]; inputs[k].hex.classList.remove('bad'); if (k in THEME_ALPHA) inputs[k].setA(draft.a[k]); }
     mode.value = draft.m; radius.value = String(draft.r); rlabel.textContent = draft.r + 'px';
   };
   const base = h('select', { class: 'field', title: 'Copy colours from another theme' }, h('option', { value: '', text: 'Copy colours from…' }),
@@ -2938,7 +2961,7 @@ function themeEditor(body, existing) {
     ...S.customThemes.filter((t) => !existing || t.id !== existing.id).map((t) => h('option', { value: 'custom:' + t.id, text: t.n })));
   base.onchange = () => {
     const s = base.value.startsWith('custom:') ? customThemeById(base.value.slice(7)) : (THEMES.find((t) => t.id === base.value) || {}).base;
-    if (s) { draft.c = Object.assign({}, s.c); draft.m = s.m; draft.r = s.r; syncInputs(); live(); }
+    if (s) { draft.c = Object.assign({}, s.c); draft.a = (sanitizeTheme(s) || draft).a; draft.m = s.m; draft.r = s.r; syncInputs(); live(); }
     base.value = '';
   };
   // ---- background picture
@@ -2952,9 +2975,9 @@ function themeEditor(body, existing) {
   const blur = h('input', { type: 'range', min: '0', max: '40', step: '1', value: String(draft.blur), class: 'range' });
   const blurLabel = h('span', { class: 'rlabel', text: draft.blur + 'px' });
   blur.oninput = () => { draft.blur = Math.round(num(blur.value, 0, 40, 0)); blurLabel.textContent = draft.blur + 'px'; live(); };
-  const pan = h('input', { type: 'range', min: '10', max: '95', step: '1', value: String(draft.pan), class: 'range' });
+  const pan = h('input', { type: 'range', min: '0', max: '100', step: '1', value: String(draft.pan), class: 'range' });
   const panLabel = h('span', { class: 'rlabel', text: draft.pan + '%' });
-  pan.oninput = () => { draft.pan = Math.round(num(pan.value, 10, 95, 50)); panLabel.textContent = draft.pan + '%'; live(); };
+  pan.oninput = () => { draft.pan = Math.round(num(pan.value, 0, 100, 50)); panLabel.textContent = draft.pan + '%'; live(); };
   const imgOpts = [
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Panels' }), h('span', { text: 'How solid the panels are over the picture. Lower shows more of it.' })), h('div', { class: 'cpair' }, pan, panLabel)),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Dim' }), h('span', { text: 'Fades the picture into the background colour so text stays readable.' })), h('div', { class: 'cpair' }, dim, dimLabel)),
