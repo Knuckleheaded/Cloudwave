@@ -420,6 +420,39 @@ fn close_bridge(bridge: &mut Option<Bridge>, why: &str) {
     }
 }
 
+/// True if another Cloudwave (1.4.2 or later) is running right now. The named mutex lives as long
+/// as this process does.
+fn another_instance_running() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name: Vec<u16> = "Local\\Cloudwave.App\0".encode_utf16().collect();
+    // SAFETY: `name` is NUL-terminated and outlives the call; the handle is deliberately kept
+    // open until the process exits.
+    unsafe {
+        let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS
+    }
+}
+
+/// If a WebView2 profile is still in use when the new browser engine starts (a Cloudwave that's
+/// still closing, e.g. right after an update restart), Chromium can't open its storage, deletes it
+/// and starts empty: settings, themes and folders gone. So wait until the old engine has really
+/// exited. Chromium keeps `EBWebView\lockfile` open (no write sharing) for as long as it runs.
+fn wait_for_profile(profile: &std::path::Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARING_VIOLATION: i32 = 32;
+    let lock = profile.join("EBWebView").join("lockfile");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match std::fs::OpenOptions::new().read(true).share_mode(0).open(&lock) {
+            Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100))
+            }
+            _ => return, // free, never created, or still busy after 20 s (then it's a live engine we can share)
+        }
+    }
+}
+
 fn main() {
     // Started by the previous version right after an update: let it close first.
     if let Some(pid) = std::env::args().find_map(|a| a.strip_prefix("--updated-from=").and_then(|p| p.parse::<u32>().ok())) {
@@ -427,6 +460,12 @@ fn main() {
     }
     let data_dir = net::data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
+    // A second Cloudwave window shares the running engine, which is fine. Otherwise make sure no
+    // closing engine still holds the profiles before ours opens them.
+    if !another_instance_running() {
+        wait_for_profile(&data_dir.join("webview"));
+        wait_for_profile(&data_dir.join("webview-login"));
+    }
     // Finish a sign-out from the previous run: wipe the isolated sign-in browser profile.
     if data_dir.join("purge_login").exists() {
         let _ = std::fs::remove_dir_all(data_dir.join("webview-login"));
