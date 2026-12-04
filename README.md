@@ -60,7 +60,7 @@
 
 ### 🎨 Make it yours
 - **14 built-in themes** (below)
-- **Custom themes**: pick 6 colours, name it, share it as a code
+- **Custom themes**: pick 6 colours (with opacity), name it, share it as a code
 - **Background pictures**: put your own image behind the app, with dim and blur sliders; share it as a theme file
 - **Custom fonts**: any installed font or your own font file
 - **Transparency** slider for the theme's panels
