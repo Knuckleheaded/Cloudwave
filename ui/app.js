@@ -267,6 +267,7 @@ function sanitizeTheme(t) {
   out.dim = Math.round(num(t.dim, 0, 90, 40));
   out.blur = Math.round(num(t.blur, 0, 40, 0));
   out.pan = Math.round(num(t.pan, 0, 100, 50)); // panel opacity (%) while a picture is shown
+  out.fit = t.fit === 'original' ? 'original' : 'fill'; // picture: fill the window, or 1:1 pixels
   const a = t.a && typeof t.a === 'object' ? t.a : {};
   out.a = {};
   for (const k in THEME_ALPHA) out.a[k] = typeof a[k] === 'number' ? Math.round(num(a[k], THEME_ALPHA[k], 100, 100)) : 100;
@@ -377,7 +378,7 @@ function parseThemeCode(s) {
     } else j = JSON.parse(s);
   } catch { return null; }
   if (j && j.cloudwaveTheme) j = j.cloudwaveTheme;
-  return j ? sanitizeTheme({ n: j.n, m: j.m, r: j.r, c: j.c, a: j.a, dim: j.dim, blur: j.blur, pan: j.pan }) : null;
+  return j ? sanitizeTheme({ n: j.n, m: j.m, r: j.r, c: j.c, a: j.a, dim: j.dim, blur: j.blur, pan: j.pan, fit: j.fit }) : null;
 }
 // A .cwtheme file: { cloudwaveTheme: {…}, image?: "data:image/webp;base64,…" }. Anything else → code.
 function parseThemeFile(txt) {
@@ -388,7 +389,7 @@ function parseThemeFile(txt) {
     return t ? { t, image: null } : null;
   }
   const c = j.cloudwaveTheme;
-  const t = sanitizeTheme({ n: c.n, m: c.m, r: c.r, c: c.c, a: c.a, dim: c.dim, blur: c.blur, pan: c.pan });
+  const t = sanitizeTheme({ n: c.n, m: c.m, r: c.r, c: c.c, a: c.a, dim: c.dim, blur: c.blur, pan: c.pan, fit: c.fit });
   if (!t) return null;
   if (j.image == null) return { t, image: null };
   const image = dataUrlToBlob(j.image);
@@ -396,7 +397,7 @@ function parseThemeFile(txt) {
 }
 const FONTS = ['Segoe UI Variable Text', 'Segoe UI', 'Bahnschrift', 'Cascadia Code', 'Consolas', 'Georgia', 'Trebuchet MS', 'Verdana', 'Candara', 'Corbel', 'Franklin Gothic Medium', 'Arial Black', 'Ink Free', 'Segoe Print', 'Comic Sans MS'];
 
-const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true, starBlink: true, see: 0, comments: true, autoplay: true };
+const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true, starBlink: true, see: 0, comments: true, cmLive: true, autoplay: true };
 const saved = store.get('cw.settings', {}) || {};
 const S = {
   me: null, liked: new Set(), ratings: {}, ratedPl: {}, retiredPl: [], playlists: [], savedPl: new Set(), following: null,
@@ -405,6 +406,7 @@ const S = {
   presets: store.get('cw.presets', {}) || {},
   queue: { name: '', route: null, tracks: [], order: [], pos: -1 },
   current: null, history: [], hpos: -1, route: { v: 'home' }, autoplay: false,
+  plPhoto: new Map(), // your playlist id → its photo on SoundCloud ('' = none)
 };
 S.customThemes = (Array.isArray(store.get('cw.themes', [])) ? store.get('cw.themes', []) : []).map(sanitizeTheme).filter(Boolean).slice(0, 60);
 // Tidy up pictures left behind by themes that no longer exist (e.g. the app closed mid-save).
@@ -465,21 +467,62 @@ function applyThemeVars() {
 }
 // Static layer under the ambient blobs: painted once, so it costs nothing while music plays.
 let bgImgShown = '';
+const bgImgSizes = new Map(); // picture url → [width, height] in pixels
 function setBgImage(url, t) {
   const layer = $('#ambient .bgimg i');
   if (!layer) return;
+  const original = !!url && t.fit === 'original';
   document.body.classList.toggle('has-bgimg', !!url);
+  document.body.classList.toggle('bgimg-original', original);
   if (url) {
     const st = document.documentElement.style;
     st.setProperty('--bgimg-dim', String(t.dim / 100));
     st.setProperty('--bgimg-blur', t.blur + 'px');
-    st.setProperty('--bgimg-scale', String(1 + t.blur / 250)); // hide the soft edges blur leaves
+    // hide the soft edges blur leaves; at original resolution the picture is never scaled
+    st.setProperty('--bgimg-scale', original ? '1' : String(1 + t.blur / 250));
     st.setProperty('--panel-a', +(t.pan * themeOp(t, 'surface')).toFixed(2) + '%');
+    if (original) sizeBgImage(url);
   }
+  paintFitRows();
   if (url === bgImgShown) return;
   bgImgShown = url;
   // url is our own /themeimg path (validated id, numeric version) or a blob: URL, never user text
   layer.style.backgroundImage = url ? `url("${url}")` : '';
+}
+// "Original resolution": one picture pixel per screen pixel, whatever the Windows display scaling
+// and Cloudwave's UI scale are, centred over the theme's background colour.
+function sizeBgImage(url) {
+  const apply = (wh) => {
+    if (!wh || bgImgShown !== url || !document.body.classList.contains('bgimg-original')) return;
+    const k = (window.devicePixelRatio || 1) * num(S.set.scale, 0.75, 1.5, 1);
+    const st = document.documentElement.style;
+    st.setProperty('--bgimg-w', (wh[0] / k).toFixed(1) + 'px');
+    st.setProperty('--bgimg-h', (wh[1] / k).toFixed(1) + 'px');
+  };
+  if (bgImgSizes.has(url)) { queueMicrotask(() => apply(bgImgSizes.get(url))); return; }
+  const im = new Image();
+  im.onload = () => {
+    if (bgImgSizes.size > 20) bgImgSizes.clear();
+    bgImgSizes.set(url, [im.naturalWidth, im.naturalHeight]);
+    apply(bgImgSizes.get(url));
+  };
+  im.src = url;
+}
+// Display scaling changes (e.g. the window moved to another monitor) come with a resize.
+window.addEventListener('resize', debounce(() => { if (document.body.classList.contains('bgimg-original') && bgImgShown) sizeBgImage(bgImgShown); }, 250));
+// The picture's custom theme while it's the one in use, else null.
+function activePicTheme() {
+  const sel = String(S.set.theme || '');
+  const t = sel.startsWith('custom:') ? customThemeById(sel.slice(7)) : null;
+  return t && t.img ? t : null;
+}
+// Settings → Appearance → "Background picture": only there while a theme with a picture is in use.
+function paintFitRows() {
+  const t = previewTheme ? null : activePicTheme();
+  for (const row of $$('.bgfit-row')) {
+    row.hidden = !t;
+    if (t) $$('button', row).forEach((b) => b.classList.toggle('on', b.dataset.fit === t.fit));
+  }
 }
 function endThemePreview() {
   if (!previewTheme) return;
@@ -782,7 +825,7 @@ async function playlistPhotoJpeg(file) {
 }
 // btn: the cover on the playlist page (gets the upload state), or null from the right-click menu
 function editPlaylistPhoto(p, btn) {
-  if (!p || !p.id || !isMine(p) || (btn && btn.classList.contains('busy'))) return;
+  if (!p || !p.id || !(isMine(p) || ownRatingPl(p)) || (btn && btn.classList.contains('busy'))) return;
   const input = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif' });
   input.onchange = async () => {
     const f = input.files && input.files[0];
@@ -811,12 +854,14 @@ async function uploadPlaylistPhoto(p, blob, url, btn) {
     const r = await fetch('/pl/artwork?id=' + Number(p.id), { method: 'POST', body: blob });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || 'upload failed');
-    if (j.artwork_url) p.artwork_url = j.artwork_url;
+    if (j.artwork_url) { p.artwork_url = j.artwork_url; S.plPhoto.set(Number(p.id), j.artwork_url); }
     toast('Playlist photo updated');
     loadPlaylists();
+    const ratedHere = S.route.v === 'rated' && Number(S.ratedPl[String(S.route.n)]) === Number(p.id);
+    if (ownRatingPl(p)) renderRatedSidebar();
     if (!img) {
       URL.revokeObjectURL(url);
-      if (S.route.v === 'playlist' && String(S.route.id) === String(p.id)) render();
+      if ((S.route.v === 'playlist' && String(S.route.id) === String(p.id)) || ratedHere) render();
       return;
     }
     img.src = url; // shows at once; switch to SoundCloud's copy when it has loaded
@@ -1880,12 +1925,13 @@ function hideCmPop(now) {
   $('#seek').classList.remove('cm-on');
   if (now) pop.replaceChildren();
 }
-function hideCmPopSoon() { clearTimeout(CM.popTimer); CM.popTimer = setTimeout(() => { if (!CM.hover) hideCmPop(); }, 220); }
+// the bubble sits above the play buttons, so give the pointer time to travel up to it
+function hideCmPopSoon() { clearTimeout(CM.popTimer); CM.popTimer = setTimeout(() => { if (!CM.hover) hideCmPop(); }, 400); }
 // While playing normally, pop up the comments the song just reached (not after a seek or jump).
 function cmTick() {
   const now = audio.currentTime * 1000, prev = CM.lastMs;
   CM.lastMs = now;
-  if (!CM.list.length || !S.set.comments || audio.paused || seekDrag != null || CM.hover || CM.composer) return;
+  if (!CM.list.length || !S.set.comments || S.set.cmLive === false || audio.paused || seekDrag != null || CM.hover || CM.composer) return;
   if (prev < 0 || now <= prev || now - prev > 1500) return;
   const hits = [];
   for (const c of CM.list) { if (c.ts > now) break; if (c.ts > prev) hits.push(c); }
@@ -2170,12 +2216,13 @@ const alive = (tok) => tok === viewTok;
 function maybeAutoplay(tracks, ctx) { if (S.autoplay) { S.autoplay = false; playFrom(tracks, 0, ctx); } }
 
 function heroEl({ art, artNode, type, title, sub, round, editArt }) {
-  // editArt: your own playlist's cover, with an "Edit photo" veil on hover
-  const a = artNode || (editArt
+  // editArt: your own playlist's cover, with an "Edit photo" veil on hover (artNode, if given,
+  // is shown under the veil instead of a picture: the ★ playlists' tiles)
+  const a = editArt
     ? h('button', { class: 'hero-art art-edit', title: 'Edit photo', 'aria-label': 'Edit photo', onclick: (e) => editArt(e.currentTarget) },
-      imgEl(art, 'art-edit-img'),
+      artNode || imgEl(art, 'art-edit-img'),
       h('span', { class: 'art-edit-veil' }, h('span', { class: 'art-edit-ic' }, ic('camera')), h('b', { class: 'art-edit-label', text: 'Edit photo' })))
-    : imgEl(art, 'hero-art' + (round ? ' round-art' : '')));
+    : artNode || imgEl(art, 'hero-art' + (round ? ' round-art' : ''));
   const el = h('div', { class: 'hero' }, a, h('div', { class: 'hero-meta' }, h('div', { class: 'hero-type' }, ...[].concat(type)), h('div', { class: 'hero-title', text: title }), h('div', { class: 'hero-sub' }, ...[].concat(sub || []))));
   if (art) dominant(art).then((c) => { if (c) el.style.setProperty('--hero', c.join(', ')); });
   return el;
@@ -2293,7 +2340,16 @@ const likedArt = (cls = 'sb-art') => h('div', { class: cls + ' liked-art' }, ic(
 // n is 1–5, or TOP for the smart "4★ and up" playlist (every song rated 4 or 5)
 const TOP = 'top';
 const TOP_NAME = '4★ and up';
-const ratedArt = (n, cls = 'sb-art') => h('div', { class: cls + ' rated-art' + (n === TOP ? ' top' : '') }, n === TOP ? '4+' : String(n), ic('star'));
+// The generated "5★" tile, or the photo you gave that playlist with a small star chip on it.
+const ratedPhoto = (n) => { const id = Number(S.ratedPl[String(n)]); return (id && S.plPhoto.get(id)) || ''; };
+function ratedArt(n, cls = 'sb-art') {
+  const label = n === TOP ? '4+' : String(n), photo = ratedPhoto(n);
+  const base = cls + ' rated-art' + (n === TOP ? ' top' : '');
+  if (!photo) return h('div', { class: base }, label, ic('star'));
+  return h('div', { class: base + ' has-photo' }, imgEl(artUrl(photo, cls.includes('hero') || cls.includes('art-edit') ? 't500x500' : 'large')), h('span', { class: 'rated-chip' }, label, ic('star')));
+}
+// One of your ★ playlists (only its photo can be changed here; its songs follow your ratings).
+const ownRatingPl = (p) => !!(p && p.id && S.me && plOwner(p) === S.me.id && Object.values(S.ratedPl).map(Number).includes(Number(p.id)));
 const ratedName = (n) => n === TOP ? TOP_NAME : `${'★'.repeat(n)} Rated ${n}/5`;
 function tile(art, title, open, play) {
   return h('button', { class: 'tile', onclick: open }, art, h('span', { class: 'tile-title', text: title }), h('span', { class: 'mini-play', onclick: (e) => { e.stopPropagation(); play(); } }, ic('play')));
@@ -2479,6 +2535,7 @@ const VIEWS = {
     if (plId) {
       try {
         pl = await api('/playlists/' + Number(plId));
+        if (pl && pl.id && plOwner(pl) === S.me.id) S.plPhoto.set(Number(pl.id), pl.artwork_url || '');
         const order = ((pl && pl.tracks) || []).map((x) => Number(x.id)).filter((id) => inRated(n, S.ratings[String(id)]));
         ids = order.concat(ids.filter((id) => !order.includes(id)));
       } catch { /* offline: local order */ }
@@ -2519,7 +2576,7 @@ const VIEWS = {
       if (S.retiredPl.length) btn.disabled = false; else btn.remove();
     } }, ic('trash'), `${dupes} old duplicate${dupes === 1 ? '' : 's'} on SoundCloud`) : null;
     el.replaceChildren(
-      heroEl({ artNode: ratedArt(n, 'hero-art'), type: [top ? 'Smart playlist · every song you rated 4 or 5' : 'Auto-sorted playlist'], title: top ? TOP_NAME : `${n}-Star`,
+      heroEl({ artNode: ownRatingPl(pl) ? ratedArt(n, 'art-edit-img') : ratedArt(n, 'hero-art'), editArt: ownRatingPl(pl) ? (btn) => editPlaylistPhoto(pl, btn) : null, type: [top ? 'Smart playlist · every song you rated 4 or 5' : 'Auto-sorted playlist'], title: top ? TOP_NAME : `${n}-Star`,
         sub: [starsEl(() => (top ? 4 : n), null, 'big'), top ? 'and up · ' : '', `${tracks.length} songs · ${fmtTotal(tracks)}`] }),
       actionsEl(tracks, ctx, [sync, share, cleanup].filter(Boolean)),
       trackList(tracks, ctx, null, { date: 'Released' }));
@@ -2879,6 +2936,8 @@ async function loadPlaylists() {
     try { const d = await api(`/users/${S.me.id}/playlists_without_albums?limit=200`); items = (d && d.collection) || []; } catch { /* none */ }
   }
   const rated = ratingPlIds();
+  // photos you gave your own playlists (the ★ ones show theirs instead of the generated tile)
+  for (const p of items) if (p.id && p.kind !== 'system-playlist' && plOwner(p) === S.me.id) S.plPhoto.set(Number(p.id), p.artwork_url || '');
   const seen = new Set();
   S.playlists = items.filter((p) => { const k = plKey(p); if (!k || seen.has(k) || rated.has(Number(p.id))) return false; seen.add(k); return true; });
   // anything in your library that you don't own is a playlist/album you saved
@@ -3279,6 +3338,9 @@ function appearanceTab(body) {
   see.oninput = () => { S.set.see = Math.round(num(see.value, 0, 90, 0)); seeLabel.textContent = S.set.see + '%'; applyAppearance(); saveSettings(); };
   const fpsSel = h('select', { class: 'field' }, ...[24, 30, 60].map((v) => h('option', { value: String(v), text: v + ' fps', selected: Number(S.set.vizFps) === v })));
   fpsSel.onchange = () => { S.set.vizFps = Number(fpsSel.value); saveSettings(); };
+  const cmLiveRow = toggleRow('Pop up while playing', 'Show comments above the progress bar as the song reaches them. Off: they only appear when you hover their avatars.', 'cmLive', () => { if (!S.set.cmLive) hideCmPop(); });
+  cmLiveRow.classList.add('sub-row');
+  cmLiveRow.hidden = !S.set.comments;
   body.append(
     h('h3', { text: 'Appearance' }),
     h('p', { class: 'help', text: 'Themes apply instantly. Catppuccin palettes follow the official spec.' }),
@@ -3295,7 +3357,8 @@ function appearanceTab(body) {
     toggleRow('Audio visualizer', 'Spectrum ring around the disc, bar meter and bass glow.', 'viz', wakeViz),
     toggleRow('Background motion', 'Slowly drifting ambient colour blobs.', 'motion'),
     toggleRow('Blinking stars', 'Rating stars flash like a wanted level when you hover or rate. Off: they just light up.', 'starBlink'),
-    toggleRow('Timed comments', 'Show SoundCloud comments under the progress bar and pop them up as the song reaches them.', 'comments', () => loadComments(S.current)),
+    toggleRow('Timed comments', 'Show SoundCloud comments as small avatars under the progress bar. Hover one to read it.', 'comments', () => { loadComments(S.current); cmLiveRow.hidden = !S.set.comments; }),
+    cmLiveRow,
     h('h4', { text: 'Performance' }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Visualizer frame rate' }), h('span', { text: '30 fps uses about half the CPU of 60 fps and looks nearly identical.' })), fpsSel),
     toggleRow('Eco mode in background', 'Pause the visualizer, spinning discs and animations while Cloudwave isn’t the focused window. Music keeps playing.', 'ecoBg', wakeViz),
@@ -3340,7 +3403,26 @@ function customThemeNodes(body) {
     h('div', { class: 'eq-top' },
       h('button', { class: 'btn primary small', onclick: () => themeEditor(body, null) }, ic('palette'), 'Create theme'),
       h('button', { class: 'btn small', onclick: () => importThemeDialog(body) }, ic('upload'), 'Import theme')),
-  ].concat(S.customThemes.length ? [list] : []);
+  ].concat(S.customThemes.length ? [list, bgFitRow()] : []);
+}
+// How the in-use theme's picture is sized. Shown only while a custom theme with a picture is in
+// use (paintFitRows keeps it in step when the theme changes).
+function bgFitRow() {
+  const opts = [['fill', 'Stretch to fill'], ['original', 'Original resolution']];
+  const seg = h('div', { class: 'seg' }, ...opts.map(([v, label]) => h('button', { text: label, dataset: { fit: v }, onclick: () => {
+    const t = activePicTheme();
+    if (!t || t.fit === v) return;
+    t.fit = v;
+    saveCustomThemes();
+    applyAppearance();
+  } })));
+  const row = h('div', { class: 'row bgfit-row' },
+    h('div', { class: 'lbl' }, h('b', { text: 'Background picture' }), h('span', { text: 'Stretch to fill scales your theme’s picture to cover the whole window (the edges may be cropped). Original resolution shows it pixel for pixel, centred, never scaled.' })),
+    seg);
+  const t = activePicTheme();
+  row.hidden = !t;
+  if (t) $$('button', seg).forEach((b) => b.classList.toggle('on', b.dataset.fit === t.fit));
+  return row;
 }
 // imgBlob: an unsaved picture from the editor; otherwise a saved theme's picture is read back.
 function shareTheme(t, imgBlob) {
@@ -3353,7 +3435,7 @@ function shareTheme(t, imgBlob) {
   file.onclick = async () => {
     file.disabled = true;
     try {
-      const out = { cloudwaveTheme: { v: 1, n: t.n, m: t.m, r: t.r, c: t.c, a: t.a, dim: t.dim, blur: t.blur, pan: t.pan } };
+      const out = { cloudwaveTheme: { v: 1, n: t.n, m: t.m, r: t.r, c: t.c, a: t.a, dim: t.dim, blur: t.blur, pan: t.pan, fit: t.fit } };
       if (t.img) {
         let b = imgBlob;
         if (!b) { const r = await fetch(themeImgUrl(t)); if (!r.ok) throw new Error('picture not found'); b = await r.blob(); }
@@ -3419,7 +3501,7 @@ function importThemeDialog(body) {
 function themeEditor(body, existing) {
   const cur = String(S.set.theme);
   const src = existing || (cur.startsWith('custom:') && customThemeById(cur.slice(7))) || (THEMES.find((t) => t.id === cur) || THEMES[0]).base;
-  const draft = sanitizeTheme({ id: existing ? existing.id : undefined, n: existing ? existing.n : 'My theme', m: src.m, r: src.r, c: Object.assign({}, src.c), a: Object.assign({}, src.a), img: existing ? existing.img : 0, dim: existing ? existing.dim : 40, blur: existing ? existing.blur : 0, pan: existing ? existing.pan : 50 });
+  const draft = sanitizeTheme({ id: existing ? existing.id : undefined, n: existing ? existing.n : 'My theme', m: src.m, r: src.r, c: Object.assign({}, src.c), a: Object.assign({}, src.a), img: existing ? existing.img : 0, dim: existing ? existing.dim : 40, blur: existing ? existing.blur : 0, pan: existing ? existing.pan : 50, fit: existing ? existing.fit : 'fill' });
   // undefined = picture unchanged, null = removed, { full, thumb } = new picture (uploaded on Save)
   let imgChange;
   const close = body.querySelector('.dlg-close');

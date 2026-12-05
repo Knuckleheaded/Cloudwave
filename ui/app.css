@@ -113,6 +113,7 @@ body.gated #ambient, body.gated #layout, body.gated #player { visibility: hidden
 #ambient .bgimg { position: absolute; inset: 0; display: none; overflow: hidden; }
 body.has-bgimg #ambient .bgimg { display: block; }
 #ambient .bgimg i { position: absolute; inset: 0; background: center / cover no-repeat; filter: blur(var(--bgimg-blur, 0px)); transform: scale(var(--bgimg-scale, 1)); }
+body.bgimg-original #ambient .bgimg i { background-size: var(--bgimg-w, auto) var(--bgimg-h, auto); }
 #ambient .bgimg::after { content: ''; position: absolute; inset: 0; background: var(--bg); opacity: var(--bgimg-dim, .4); }
 body.has-bgimg #ambient .grain { display: none; }
 /* with a picture, panels turn see-through (per-theme slider) and use a light glass blur so it shows */
@@ -213,6 +214,14 @@ body.see-through .searchbox:hover { background: color-mix(in srgb, color-mix(in 
 /* the smart 4★-and-up playlist: same tile, brighter, with a soft star glow */
 .rated-art.top { background: radial-gradient(circle at 30% 25%, color-mix(in srgb, var(--star) 32%, transparent), transparent 60%), linear-gradient(135deg, var(--accent), var(--accent-2)); color: #fff; letter-spacing: -.5px; text-shadow: 0 1px 6px rgba(0,0,0,.35); }
 .rated-art.top .ic { fill: #fff; filter: drop-shadow(0 0 4px var(--star)); }
+/* a ★ playlist with your own photo: the photo, plus a small chip saying which rating it is */
+.rated-art.has-photo { position: relative; overflow: hidden; background: var(--bg-4); }
+.rated-art.has-photo > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; border-radius: inherit; }
+.rated-chip { position: absolute; right: 3px; bottom: 3px; display: inline-flex; align-items: center; gap: 1px; padding: 1px 4px; border-radius: 6px; background: rgba(0, 0, 0, .62); color: var(--star); font: 800 10px/1.3 var(--font); letter-spacing: 0; text-shadow: none; }
+.rated-art.top .rated-chip { color: #fff; }
+.rated-art .rated-chip .ic { width: 9px; height: 9px; }
+.hero-art .rated-chip, .art-edit-img .rated-chip { right: 10px; bottom: 10px; padding: 3px 9px; border-radius: 10px; font-size: 18px; }
+.hero-art .rated-chip .ic, .art-edit-img .rated-chip .ic { width: 16px; height: 16px; }
 .sb-meta { min-width: 0; flex: 1; }
 .sb-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sb-sub { font-size: 12.5px; color: var(--fg-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; display: flex; align-items: center; gap: 5px; }
@@ -233,6 +242,8 @@ body.see-through .searchbox:hover { background: color-mix(in srgb, color-mix(in 
 .art-edit { position: relative; display: block; padding: 0; overflow: hidden; cursor: pointer; }
 .art-edit-img { width: 100%; height: 100%; display: block; object-fit: cover; border-radius: inherit; transition: transform .4s cubic-bezier(.2, .8, .2, 1), filter .4s; }
 .art-edit-img:not([src]) { visibility: hidden; }
+/* a ★ playlist's tile (or its photo) under the Edit photo veil */
+.art-edit-img.rated-art { display: grid; place-items: center; visibility: visible; font-size: 84px; }
 .art-edit-veil { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; border-radius: inherit; color: #fff; opacity: 0; transition: opacity .25s ease;
   background: linear-gradient(150deg, color-mix(in srgb, var(--accent) 45%, transparent), color-mix(in srgb, var(--accent-2) 30%, transparent)), rgba(0, 0, 0, .45); }
 .art-edit-ic { width: 58px; height: 58px; border-radius: 50%; display: grid; place-items: center; background: rgba(255, 255, 255, .14); border: 1px solid rgba(255, 255, 255, .3); backdrop-filter: blur(6px); box-shadow: 0 6px 24px rgba(0, 0, 0, .3); transform: scale(.8) translateY(8px); transition: transform .4s cubic-bezier(.2, 1.4, .4, 1); }
@@ -526,7 +537,8 @@ body.no-spin .disc, body.no-spin .imm-disc, body.no-spin .mini-disc { animation:
 @keyframes cmghost { 50% { transform: scale(1.18); } }
 .slider.seek.cm-on .tip, .slider.seek:has(.cm-compose) .tip { opacity: 0; }
 
-.cm-pop, .cm-compose { position: absolute; bottom: 24px; left: 0; z-index: 30; background: var(--solid); border: 1px solid var(--border); box-shadow: 0 14px 36px rgba(0,0,0,.5); opacity: 0; pointer-events: none; cursor: default;
+/* above the play buttons (seek 16 px + gap 6 px + controls 38 px + 6 px air), so they stay usable */
+.cm-pop, .cm-compose { position: absolute; bottom: 66px; left: 0; z-index: 30; background: var(--solid); border: 1px solid var(--border); box-shadow: 0 14px 36px rgba(0,0,0,.5); opacity: 0; pointer-events: none; cursor: default;
   transform: translateX(var(--cm-x, -50%)) translateY(8px) scale(.96); transform-origin: bottom center; transition: opacity .16s, transform .22s cubic-bezier(.2,1.4,.4,1); }
 .cm-pop.show, .cm-compose.show { opacity: 1; transform: translateX(var(--cm-x, -50%)) translateY(0) scale(1); pointer-events: auto; }
 .cm-pop.live { pointer-events: none; }
@@ -659,6 +671,9 @@ body.gated #gate { display: grid; }
 .dlg-body h4 { margin: 26px 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: 1.2px; color: var(--fg-mute); }
 .dlg-body p.help { color: var(--fg-dim); margin: 4px 0 14px; line-height: 1.5; font-size: 13px; }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--border); }
+.row.sub-row { padding-left: 22px; }
+.bgfit-row .seg { flex: none; }
+.bgfit-row .seg button { white-space: nowrap; }
 .row .lbl b { display: block; font-weight: 600; }
 .row .lbl span { color: var(--fg-dim); font-size: 12.5px; }
 .switch { width: 42px; height: 24px; border-radius: 999px; background: var(--bg-4); position: relative; transition: background .2s; flex: none; }

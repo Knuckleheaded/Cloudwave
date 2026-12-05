@@ -1407,7 +1407,19 @@ impl State {
             return err(400, "missing playlist id");
         };
         let Some(uid) = self.my_id() else { return err(401, "not_logged_in") };
-        if let Err((s, m)) = self.editable_playlist(uid, pid) {
+        // Your ★ playlists may get a photo too (only the photo: their songs, title and sharing
+        // stay managed by the ratings). Any other playlist must be one you can edit.
+        let managed = self.load_ratings().users.get(&uid.to_string()).map(|u| u.playlists.values().any(|&p| p == pid)).unwrap_or(false);
+        if managed {
+            let owner = match self.playlist_get(pid) {
+                Ok(Some(v)) => v.get("user_id").and_then(|x| x.as_u64()).or_else(|| v.pointer("/user/id").and_then(|x| x.as_u64())),
+                Ok(None) => return err(404, "That playlist isn't on SoundCloud right now"),
+                Err(e) => return err(502, &e),
+            };
+            if owner != Some(uid) {
+                return err(403, "You can only edit your own playlists");
+            }
+        } else if let Err((s, m)) = self.editable_playlist(uid, pid) {
             return err(s, &m);
         }
         let body = json!({ "image_data": base64(body) });

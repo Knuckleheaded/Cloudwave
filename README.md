@@ -31,7 +31,7 @@
 - **16-band EQ** with presets from [squig.link](https://squig.link) and a limiter
 - **Adaptive colours** that follow the cover art
 - **Autoplay**: when your playlist or queue ends, similar songs keep playing, like SoundCloud's autoplay station
-- **Timed comments** under the progress bar that pop up as the song reaches them; press **C** to comment at the current moment
+- **Timed comments** under the progress bar that pop up as the song reaches them (or only when you hover them); press **C** to comment at the current moment
 - **Your stats** in Settings → Account: hours in Cloudwave, listening time, most played songs and artists (kept on your PC)
 - **Discord status**: "Listening to Cloudwave" with song, cover and a Listen button
 
@@ -54,6 +54,7 @@
 - **Rate songs 1–5 stars**; they sort themselves into private SoundCloud playlists
 - Ratings **sync both ways**: songs you add, move or remove in those playlists on SoundCloud show up here
 - A smart **4★ and up** playlist on SoundCloud keeps every song you rated 4 or 5 (private unless you share it)
+- Give the ★ playlists **your own photos**; a small star chip keeps them recognisable
 - Stars **blink on hover**, wanted-level style (can be turned off)
 - **Create, rename and delete playlists**; add and remove songs; make them public or private; change their photo
 - **Folders** for your playlists: name them, drag playlists in (kept on this PC)
@@ -66,6 +67,7 @@
 - **14 built-in themes** (below)
 - **Custom themes**: pick 6 colours (with opacity), name it, share it as a code
 - **Background pictures**: put your own image behind the app, with dim and blur sliders; share it as a theme file
+- **Stretch to fill or original resolution**: show the picture covering the window, or pixel for pixel, never scaled
 - **Custom fonts**: any installed font or your own font file
 - **Transparency** slider for the theme's panels
 - Toggle glass panels, spinning discs, visualizer and background motion
