@@ -155,7 +155,7 @@ Releases are built by [GitHub Actions](.github/workflows/release.yml) from the t
 - Background pictures are decoded and re-encoded before they're saved, so only plain pixels are kept (no metadata,
   no scripts). They stay in `%APPDATA%\Cloudwave\themes` and are only shared when you save a theme file.
 - Listening stats are counted on your PC (`%APPDATA%\Cloudwave\stats-*.json`) and never sent anywhere.
-- Comments are posted only when you press Post, as plain text (1–1000 characters), and you can delete your own.
+- Comments are posted only after you confirm them, as plain text (1–1000 characters), and you can delete your own.
 - The Discord status is **off by default** and only talks to the Discord app on your PC.
 - The update check only asks this repository's GitHub releases. An update is installed only when you click
   **Update now**, and only if it's newer, has the size GitHub lists and matches the SHA-256 checksum GitHub

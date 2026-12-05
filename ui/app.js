@@ -859,12 +859,13 @@ function openDialog(title, content, actions, cls, canClose) {
 function confirmDialog(title, text, okLabel, danger) {
   return new Promise((res) => {
     let done = false;
-    const finish = (v) => { if (!done) { done = true; res(v); } close(); };
-    const close0 = openDialog(title, [h('p', { class: 'help', text })], [
-      h('button', { class: 'btn', text: 'Cancel', onclick: () => finish(false) }),
-      h('button', { class: 'btn ' + (danger ? 'danger-fill' : 'primary'), text: okLabel, onclick: () => finish(true) }),
-    ]);
-    const close = () => { close0(); if (!done) { done = true; res(false); } };
+    const settle = (v) => { if (!done) { done = true; res(v); } };
+    // every way of closing (Cancel, ×, Esc, clicking outside) goes through canClose, so the answer
+    // is always "no" unless the OK button settled it first
+    const close = openDialog(title, [h('p', { class: 'help', text })], [
+      h('button', { class: 'btn', text: 'Cancel', onclick: () => close() }),
+      h('button', { class: 'btn ' + (danger ? 'danger-fill' : 'primary'), text: okLabel, onclick: () => { settle(true); close(); } }),
+    ], null, () => { settle(false); return true; });
   });
 }
 
@@ -1949,7 +1950,7 @@ function openComposer() {
 // Closes the composer. Something already typed is kept unless it's an explicit close.
 function closeComposer(force) {
   const c = CM.composer;
-  if (!c || c.busy || (!force && c.input.value.trim())) return;
+  if (!c || c.busy || c.confirming || (!force && c.input.value.trim())) return;
   CM.composer = null;
   c.box.classList.remove('show');
   c.ghost.remove();
@@ -1959,9 +1960,17 @@ function closeComposer(force) {
 }
 async function submitComment() {
   const c = CM.composer;
-  if (!c || c.busy) return;
+  if (!c || c.busy || c.confirming) return;
   const body = c.input.value.replace(/\s+/g, ' ').trim();
   if (!body) return;
+  // comments are public: always ask first (the dialog has no default button, so a second
+  // Enter can't post by accident)
+  c.confirming = true;
+  c.input.blur();
+  const ok = await confirmDialog('Post this comment?', `“${body.length > 200 ? body.slice(0, 200) + '…' : body}” will be posted publicly on “${c.t.title || 'this song'}” at ${fmtTime(c.ts)}. Anyone can see it on SoundCloud.`, 'Post comment');
+  c.confirming = false;
+  if (CM.composer !== c) return;
+  if (!ok) { c.input.focus(); return; }
   c.busy = true;
   c.box.classList.add('busy');
   c.input.disabled = true;
@@ -3986,6 +3995,8 @@ function onKey(e) {
   if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); $('#nav-back').click(); return; }
   if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); $('#nav-fwd').click(); return; }
   if (typing || !S.me || document.body.classList.contains('gated')) return;
+  // a dialog is asking something: player shortcuts wait until it's answered
+  if (document.querySelector('.pop-back')) return;
   if (e.ctrlKey && e.key === 'ArrowRight') { e.preventDefault(); next(false); return; }
   if (e.ctrlKey && e.key === 'ArrowLeft') { e.preventDefault(); prev(); return; }
   if (e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'r') { e.preventDefault(); if (!e.repeat) cycleRepeat(); return; }
