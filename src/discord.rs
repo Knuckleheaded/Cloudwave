@@ -235,8 +235,16 @@ fn run(rx: Receiver<Option<Wanted>>, dir: PathBuf, notify: Notify) {
 
 fn connect(client_id: &str) -> std::io::Result<File> {
     let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "Discord isn't running");
+    use std::os::windows::fs::OpenOptionsExt;
+    // Whatever answers on this pipe may only *identify* Cloudwave, never act as the Windows user
+    // (by default a pipe server can impersonate its client). SECURITY_IDENTIFICATION.
+    const SECURITY_IDENTIFICATION: u32 = 1 << 16;
     for i in 0..10 {
-        let f = std::fs::OpenOptions::new().read(true).write(true).open(format!(r"\\.\pipe\discord-ipc-{i}"));
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(format!(r"\\.\pipe\discord-ipc-{i}"));
         let mut f = match f {
             Ok(f) => f,
             Err(e) => {

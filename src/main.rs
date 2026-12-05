@@ -223,6 +223,42 @@ fn login_nav_allowed(s: &str) -> bool {
         )
 }
 
+/// Pages the hidden bridge window may show: soundcloud.com only (no other site, not even the
+/// sign-in providers), because account changes are run with the session credential in that page.
+fn bridge_nav_allowed(s: &str) -> bool {
+    let Ok(u) = Url::parse(s) else { return false };
+    u.scheme() == "https" && u.port().is_none() && host_matches(&u, &["soundcloud.com"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_stays_on_soundcloud() {
+        assert!(bridge_nav_allowed(BRIDGE_URL));
+        assert!(bridge_nav_allowed("https://soundcloud.com/discover"));
+        assert!(bridge_nav_allowed("https://m.soundcloud.com/x"));
+        for bad in [
+            "http://soundcloud.com/robots.txt",
+            "https://soundcloud.com:8443/robots.txt",
+            "https://evilsoundcloud.com/",
+            "https://soundcloud.com.evil.net/",
+            "https://sites.googleusercontent.com/x",
+            "https://accounts.google.com/",
+            "https://geo.captcha-delivery.com/captcha/",
+            "about:blank",
+            "javascript:alert(1)",
+        ] {
+            assert!(!bridge_nav_allowed(bad), "{bad}");
+        }
+    }
+}
+
+/// Run in the bridge page before every call: if that page isn't soundcloud.com (whatever it is,
+/// it can't fake `location`), the call isn't made, so the credential never reaches another site.
+const BRIDGE_GUARD: &str = r"/^https:\/\/([a-z0-9-]+\.)*soundcloud\.com$/.test(location.origin)&&window.__cw&&";
+
 /// Opens a link in the user's browser, but only well-known https sites.
 fn open_external(s: &str) {
     let Ok(u) = Url::parse(s) else { return };
@@ -397,7 +433,9 @@ fn open_bridge(
                 let _ = p.send_event(UserEvent::BridgeIpc(req.into_body()));
             }
         })
-        .with_navigation_handler(|u| u == BRIDGE_URL || login_nav_allowed(&u))
+        // The session credential is handed to whatever page this window shows, so it may only
+        // ever show soundcloud.com itself (the security check runs in a frame inside it).
+        .with_navigation_handler(|u| bridge_nav_allowed(&u))
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .build(&window)
         .ok()?;
@@ -615,7 +653,7 @@ fn main() {
                             let js = |v: &str| serde_json::to_string(v).unwrap_or_else(|_| "\"\"".into());
                             let body = c.body.as_deref().map(js).unwrap_or_else(|| "null".into());
                             let script = format!(
-                                "window.__cw&&window.__cw.call({},{},{},{},{})",
+                                "{BRIDGE_GUARD}window.__cw.call({},{},{},{},{})",
                                 c.id,
                                 js(&c.method),
                                 js(&c.url),
