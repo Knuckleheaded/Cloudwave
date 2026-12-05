@@ -422,6 +422,9 @@ body.no-spin .disc, body.no-spin .imm-disc, body.no-spin .mini-disc { animation:
 .qi .qm { min-width: 0; flex: 1; }
 .qi .qt { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .qi .qa { font-size: 12.5px; color: var(--fg-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+.q-auto-head { display: flex; align-items: center; gap: 6px; margin: 10px 4px 4px; padding-top: 10px; border-top: 1px solid var(--border); font-size: 12px; color: var(--fg-dim); }
+.q-auto-head .ic { width: 13px; height: 13px; color: var(--accent); }
+.q-auto-head b { color: var(--fg); font-weight: 700; }
 .qi .qd { font-size: 12px; color: var(--fg-mute); font-variant-numeric: tabular-nums; }
 
 /* ============================================================================================

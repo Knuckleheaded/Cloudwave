@@ -396,7 +396,7 @@ function parseThemeFile(txt) {
 }
 const FONTS = ['Segoe UI Variable Text', 'Segoe UI', 'Bahnschrift', 'Cascadia Code', 'Consolas', 'Georgia', 'Trebuchet MS', 'Verdana', 'Candara', 'Corbel', 'Franklin Gothic Medium', 'Arial Black', 'Ink Free', 'Segoe Print', 'Comic Sans MS'];
 
-const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true, starBlink: true, see: 0, comments: true };
+const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true, starBlink: true, see: 0, comments: true, autoplay: true };
 const saved = store.get('cw.settings', {}) || {};
 const S = {
   me: null, liked: new Set(), ratings: {}, ratedPl: {}, retiredPl: [], playlists: [], savedPl: new Set(), following: null,
@@ -1364,8 +1364,15 @@ function playPos(pos) {
   const q = S.queue;
   if (pos < 0 || pos >= q.order.length) return;
   q.pos = pos;
-  loadTrack(q.tracks[q.order[pos]], true);
+  const t = q.tracks[q.order[pos]];
+  // reaching the autoplay part of the queue: say so where it shows what's playing
+  if (q.auto && q.auto.has(q.order[pos]) && q.name !== AUTO_NAME) {
+    q.name = AUTO_NAME; q.route = null;
+    $('#np-ctx').textContent = AUTO_NAME;
+  }
+  loadTrack(t, true);
   renderQueuePanel();
+  autoplayPrefetch();
 }
 function next(auto) {
   const q = S.queue;
@@ -1375,7 +1382,68 @@ function next(auto) {
     if (S.set.shuffle) q.order = shuffled(q.order);
     return playPos(0);
   }
+  if (S.set.autoplay !== false && S.current) {
+    // the queue ran out before the prefetch landed (or it failed): fetch now, then carry on
+    const at = q.pos;
+    autoplayMore().then((ok) => {
+      if (S.queue === q && q.pos === at && q.pos + 1 < q.order.length) playPos(q.pos + 1);
+      else if (!ok && auto) { audio.pause(); audio.currentTime = 0; }
+    });
+    return;
+  }
   if (auto) { audio.pause(); audio.currentTime = 0; }
+}
+
+// Autoplay: when the queue ends, keep going with similar songs, like soundcloud.com's autoplay
+// station. Fetched as the last song starts, so "Up next" already shows what comes after. The
+// station for the last song comes first; SoundCloud's related songs are the fallback.
+const AUTO_NAME = 'Autoplay · similar songs';
+const AUTO_BATCH = 25;
+let autoBusy = null;
+function autoplayPrefetch() {
+  const q = S.queue;
+  if (S.set.autoplay !== false && S.set.repeat !== 'all' && q.order.length && q.pos >= q.order.length - 1) autoplayMore();
+}
+function autoplayMore() {
+  if (autoBusy) return autoBusy;
+  const q = S.queue, seed = S.current;
+  if (!seed || !seed.id || !S.me) return Promise.resolve(false);
+  autoBusy = (async () => {
+    const have = new Set(q.tracks.map((t) => Number(t && t.id)));
+    const sid = Number(seed.id);
+    for (const p of [`/stations/soundcloud:track-stations:${sid}/tracks?limit=50`, `/tracks/${sid}/related?limit=50`]) {
+      let list = [];
+      try {
+        const d = await api(p);
+        list = ((d && d.collection) || []).map((x) => (x && x.track ? x.track : x)).filter((x) => x && Number.isSafeInteger(Number(x.id)) && Number(x.id) > 0);
+      } catch { continue; }
+      list = list.filter((t, i, a) => !have.has(Number(t.id)) && a.findIndex((u) => Number(u.id) === Number(t.id)) === i);
+      list = (await hydrate(list.slice(0, AUTO_BATCH * 2))).filter((t) => t.policy !== 'BLOCK').slice(0, AUTO_BATCH);
+      if (S.queue !== q) return false; // a new queue started meanwhile
+      if (!list.length) continue;
+      const start = q.tracks.length;
+      q.auto = q.auto || new Set();
+      list.forEach((_, i) => q.auto.add(start + i));
+      q.tracks.push(...list);
+      q.order.push(...list.map((_, i) => start + i));
+      renderQueuePanel();
+      return true;
+    }
+    return false;
+  })().catch(() => false).finally(() => { autoBusy = null; });
+  return autoBusy;
+}
+// Turning autoplay off takes its upcoming songs out of the queue.
+function autoplayDrop() {
+  const q = S.queue;
+  if (!q.auto) return;
+  q.order = q.order.filter((k, i) => i <= q.pos || !q.auto.has(k));
+  renderQueuePanel();
+}
+// Where a song you queue goes: before the upcoming autoplay songs, like on SoundCloud.
+function queueEndIndex(q) {
+  const i = q.auto ? q.order.findIndex((k, j) => j > q.pos && q.auto.has(k)) : -1;
+  return i >= 0 ? i : q.order.length;
 }
 function prev() {
   if (audio.currentTime > 3 || S.queue.pos <= 0) { audio.currentTime = 0; return; }
@@ -1416,7 +1484,7 @@ function addToQueue(t) {
   const q = S.queue;
   if (!q.order.length) return playFrom([t], 0, { name: 'Your queue' });
   q.tracks.push(t);
-  q.order.push(q.tracks.length - 1);
+  q.order.splice(queueEndIndex(q), 0, q.tracks.length - 1);
   renderQueuePanel();
   toast('Added to queue');
 }
@@ -1541,11 +1609,15 @@ function renderQueuePanel() {
   const q = S.queue, box = $('#np-queue');
   $('#np-qname').textContent = q.name ? `Next from: ${q.name}` : '';
   const items = q.order.slice(q.pos + 1, q.pos + 31);
-  if (!items.length) { box.replaceChildren(h('div', { class: 'np-queue-name', text: 'Nothing queued.' })); return; }
-  box.replaceChildren(...items.map((k, j) => {
+  if (!items.length) { box.replaceChildren(h('div', { class: 'np-queue-name', text: S.set.autoplay !== false && S.current ? 'Autoplay picks similar songs when this one ends.' : 'Nothing queued.' })); return; }
+  let autoShown = q.name === AUTO_NAME; // already playing autoplay: no divider needed
+  box.replaceChildren(...items.flatMap((k, j) => {
     const t = q.tracks[k];
-    return h('button', { class: 'qi', onclick: () => playPos(q.pos + 1 + j), oncontextmenu: (e) => trackMenu(e, t) },
+    const row = h('button', { class: 'qi', onclick: () => playPos(q.pos + 1 + j), oncontextmenu: (e) => trackMenu(e, t) },
       imgEl(tArt(t, 'large')), h('div', { class: 'qm' }, h('div', { class: 'qt', text: t.title }), h('div', { class: 'qa', text: tArtist(t) })), h('span', { class: 'qd', text: fmtTime(tDur(t)) }));
+    if (autoShown || !q.auto || !q.auto.has(k)) return [row];
+    autoShown = true;
+    return [h('div', { class: 'q-auto-head' }, ic('sparkle'), h('b', { text: 'Autoplay' }), h('span', { text: 'similar songs' })), row];
   }));
 }
 
@@ -3090,6 +3162,8 @@ function audioTab(body) {
     h('h3', { text: 'Audio quality' }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Stream quality' }), qHelp), qSel),
     h('p', { class: 'help', text: (nowQ ? `Now playing: ${nowQ}. ` : '') + 'SoundCloud only offers the 256 kbps stream to Go+ subscribers; without Go+, Best available plays the best stream you get.' }),
+    h('h3', { text: 'Playback' }),
+    toggleRow('Autoplay', 'When your queue or playlist ends, keep playing similar songs, like SoundCloud’s autoplay station. Repeat all still loops instead.', 'autoplay', () => { if (S.set.autoplay) autoplayPrefetch(); else autoplayDrop(); }),
     h('h3', { text: 'Equalizer' }),
     h('p', { class: 'help', text: '16-band graphic EQ or up to 16 parametric filters, processed in real time. Double-click a slider to reset it; scroll to nudge by 0.5 dB.' }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Enable equalizer' }), h('span', { text: 'Bypass to hear the original stream.' })), sw(e.enabled, (v) => { e.enabled = v; eqChanged(true); })),

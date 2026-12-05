@@ -30,6 +30,7 @@
 - **Audio quality setting**: Best available (AAC 256 kbps with Go+), Standard or Data saver
 - **16-band EQ** with presets from [squig.link](https://squig.link) and a limiter
 - **Adaptive colours** that follow the cover art
+- **Autoplay**: when your playlist or queue ends, similar songs keep playing, like SoundCloud's autoplay station
 - **Timed comments** under the progress bar that pop up as the song reaches them; press **C** to comment at the current moment
 - **Your stats** in Settings → Account: hours in Cloudwave, listening time, most played songs and artists (kept on your PC)
 - **Discord status**: "Listening to Cloudwave" with song, cover and a Listen button
