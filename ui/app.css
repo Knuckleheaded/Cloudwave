@@ -363,7 +363,6 @@ body:not(.is-playing) .eqbars i { animation-play-state: paused; }
 .empty { padding: 60px 30px; text-align: center; color: var(--fg-dim); }
 .empty h3 { color: var(--fg); font-size: 22px; margin: 12px 0 6px; font-family: var(--font-display); }
 .empty .ic { width: 54px; height: 54px; color: var(--fg-mute); }
-@media (max-width: 1280px) { .tr { grid-template-columns: 44px minmax(200px, 4fr) 104px 64px; } .tr .c-album, .tr .c-date { display: none; } }
 
 /* ============================================================================================
    Now playing (right) panel
@@ -747,6 +746,8 @@ textarea.field { height: 130px; padding: 10px 12px; width: 100%; resize: vertica
    Track row ⋯ button
    ============================================================================================ */
 .tr { grid-template-columns: 44px minmax(220px, 4fr) minmax(120px, 2fr) 120px 104px 86px; }
+/* narrow windows drop the uploader and date columns; must come after the rule above to win */
+@media (max-width: 1280px) { .tr { grid-template-columns: 44px minmax(200px, 4fr) 104px 86px; } .tr .c-album, .tr .c-date { display: none; } }
 .tr .dur { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 .tr .rowmore { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; color: var(--fg-dim); opacity: 0; transition: opacity .12s, background .12s; }
 .tr .rowmore .ic { width: 18px; height: 18px; }
