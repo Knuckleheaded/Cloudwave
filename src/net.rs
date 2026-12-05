@@ -213,6 +213,28 @@ fn ui_write_allowed(method: &str, path: &str, my_id: Option<u64>) -> bool {
     }
 }
 
+/// Playlist photos are re-encoded by the UI (at most 1200 × 1200 JPEG), so this is generous.
+const MAX_ARTWORK: usize = 4 << 20;
+
+/// A whole JPEG: starts with SOI + a marker and ends with EOI.
+fn looks_like_jpeg(b: &[u8]) -> bool {
+    b.len() > 128 && b.starts_with(&[0xFF, 0xD8, 0xFF]) && b.ends_with(&[0xFF, 0xD9])
+}
+
+/// Standard base64 with padding (RFC 4648), for SoundCloud's `image_data`.
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
 fn path_ok(p: &str) -> bool {
     p.starts_with('/')
         && !p.starts_with("//")
@@ -973,6 +995,7 @@ impl State {
             ("POST", "/pl/remove") => self.r_pl("remove", req.body()),
             ("POST", "/pl/update") => self.r_pl("update", req.body()),
             ("POST", "/pl/delete") => self.r_pl("delete", req.body()),
+            ("POST", "/pl/artwork") => self.r_pl_artwork(&req),
             ("POST", "/logout") => {
                 self.logout();
                 json_resp(200, &json!({ "ok": true }))
@@ -1279,6 +1302,33 @@ impl State {
         let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
         let sharing = v.get("sharing").and_then(|x| x.as_str()).unwrap_or("private").to_string();
         Ok((ids, title, sharing))
+    }
+
+    /// New cover photo for one of your playlists. The UI sends a JPEG it re-encoded itself (never
+    /// the picked file); it goes to SoundCloud the way soundcloud.com does it: base64 `image_data`.
+    fn r_pl_artwork(&self, req: &Request<Vec<u8>>) -> Resp {
+        let body = req.body();
+        if body.len() > MAX_ARTWORK {
+            return err(413, "That photo is too large");
+        }
+        if !looks_like_jpeg(body) {
+            return err(400, "not a JPEG image");
+        }
+        let Some(pid) = query_param(req, "id").and_then(|s| s.parse::<u64>().ok()).filter(|&p| p > 0) else {
+            return err(400, "missing playlist id");
+        };
+        let Some(uid) = self.my_id() else { return err(401, "not_logged_in") };
+        if let Err((s, m)) = self.editable_playlist(uid, pid) {
+            return err(s, &m);
+        }
+        let body = json!({ "image_data": base64(body) });
+        match self.api_json("PUT", &format!("/playlists/soundcloud:playlists:{pid}/artwork"), Some(&body)) {
+            Ok(v) => {
+                let art = v.get("artwork_url").and_then(|a| a.as_str()).unwrap_or("");
+                json_resp(200, &json!({ "ok": true, "artwork_url": art }))
+            }
+            Err(e) => err(502, &e),
+        }
     }
 
     fn r_pl(&self, op: &str, body: &[u8]) -> Resp {
@@ -1647,9 +1697,28 @@ mod tests {
             ("DELETE", "/playlists/456"),                 // deleting goes through /pl/delete only
             ("PUT", "/playlists/456"),                    // edits go through /pl/* only
             ("PUT", "/me/system_playlist_reposts/1"),     // not supported
+            ("PUT", "/playlists/soundcloud:playlists:456/artwork"), // photos go through /pl/artwork only
         ] {
             assert!(!ui_write_allowed(m, p, me), "{m} {p}");
         }
+    }
+
+    #[test]
+    fn artwork_encoding() {
+        // RFC 4648 test vectors
+        for (i, o) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {
+            assert_eq!(base64(i.as_bytes()), o);
+        }
+        assert_eq!(base64(&[0xFB, 0xFF, 0xBF]), "+/+/");
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpeg.resize(200, 0);
+        jpeg.extend([0xFF, 0xD9]);
+        assert!(looks_like_jpeg(&jpeg));
+        assert!(!looks_like_jpeg(&jpeg[..jpeg.len() - 1])); // cut short
+        let mut png = jpeg.clone();
+        png[..4].copy_from_slice(&[0x89, b'P', b'N', b'G']);
+        assert!(!looks_like_jpeg(&png));
+        assert!(!looks_like_jpeg(&[0xFF, 0xD8, 0xFF, 0xD9])); // too small to be a picture
     }
 
     #[test]

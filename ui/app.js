@@ -748,6 +748,89 @@ async function setPlaylistSharing(p, priv) {
   } catch (e) { toast('Couldn’t change privacy: ' + e.message, true); }
 }
 
+// Your playlist's cover photo: cropped to a centred square and re-encoded here as a JPEG (only
+// plain pixels leave this PC), previewed, then sent to SoundCloud.
+const PL_ART_MAX = 1200;
+async function playlistPhotoJpeg(file) {
+  if (!THEME_IMG_TYPES.test(file.type)) throw new Error('Use a PNG, JPG, WebP, GIF, BMP or AVIF picture');
+  if (file.size > 25 * 1024 * 1024) throw new Error('That picture is too large (25 MB max)');
+  const [w, hgt] = await loadImageSize(file);
+  if (!w || !hgt || w * hgt > 64e6) throw new Error('That picture is too big (64 megapixels max)');
+  let bmp;
+  try { bmp = await createImageBitmap(file); } catch { throw new Error('That image couldn’t be read'); }
+  try {
+    const side = Math.min(bmp.width, bmp.height), out = Math.min(PL_ART_MAX, side);
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = out;
+    const g = cv.getContext('2d');
+    g.imageSmoothingQuality = 'high';
+    g.fillStyle = '#000'; // see-through PNGs get black behind them, not JPEG's default
+    g.fillRect(0, 0, out, out);
+    g.drawImage(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side, 0, 0, out, out);
+    for (const q of [0.9, 0.8, 0.7]) {
+      const b = await new Promise((res) => cv.toBlob(res, 'image/jpeg', q));
+      if (b && b.size <= 3.5 * 1024 * 1024) return { blob: b, side: out };
+    }
+    throw new Error('That picture couldn’t be made small enough');
+  } finally { bmp.close(); }
+}
+// btn: the cover on the playlist page (gets the upload state), or null from the right-click menu
+function editPlaylistPhoto(p, btn) {
+  if (!p || !p.id || !isMine(p) || (btn && btn.classList.contains('busy'))) return;
+  const input = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif' });
+  input.onchange = async () => {
+    const f = input.files && input.files[0];
+    if (!f) return;
+    let pic;
+    try { pic = await playlistPhotoJpeg(f); } catch (e) { return toast(e.message, true); }
+    const url = URL.createObjectURL(pic.blob);
+    let saving = false;
+    const save = h('button', { class: 'btn primary' }, ic('check'), 'Use this photo');
+    const close = openDialog('New playlist photo', [
+      h('div', { class: 'art-edit-prev' }, imgEl(url)),
+      h('p', { class: 'help', text: `This becomes the cover of “${p.title}” on SoundCloud too${p.sharing === 'private' ? '' : ', where anyone can see it'}. It’s cropped to a square.` }),
+      pic.side < 500 ? h('p', { class: 'help warn', text: `This picture is small (${pic.side} px), so it may look blurry. 800 px or more looks best.` }) : null,
+    ], [h('button', { class: 'btn', text: 'Cancel', onclick: () => close() }), save], 'art-edit-pop',
+    () => { if (!saving) URL.revokeObjectURL(url); return true; });
+    save.onclick = () => { saving = true; close(); uploadPlaylistPhoto(p, pic.blob, url, btn); };
+  };
+  input.click();
+}
+async function uploadPlaylistPhoto(p, blob, url, btn) {
+  const live = btn && btn.isConnected ? btn : null;
+  const img = live && live.querySelector('img');
+  const label = live && live.querySelector('.art-edit-label');
+  if (live) { live.classList.add('busy'); label.textContent = 'Uploading…'; }
+  try {
+    const r = await fetch('/pl/artwork?id=' + Number(p.id), { method: 'POST', body: blob });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || 'upload failed');
+    if (j.artwork_url) p.artwork_url = j.artwork_url;
+    toast('Playlist photo updated');
+    loadPlaylists();
+    if (!img) {
+      URL.revokeObjectURL(url);
+      if (S.route.v === 'playlist' && String(S.route.id) === String(p.id)) render();
+      return;
+    }
+    img.src = url; // shows at once; switch to SoundCloud's copy when it has loaded
+    const real = j.artwork_url ? artUrl(j.artwork_url, 't500x500') : '';
+    if (!real) return;
+    const pre = new Image();
+    pre.onload = () => {
+      if (img.src === url) img.src = real;
+      URL.revokeObjectURL(url);
+      dominant(real).then((c) => { const hero = live.closest('.hero'); if (c && hero) hero.style.setProperty('--hero', c.join(', ')); });
+    };
+    pre.src = real;
+  } catch (e) {
+    URL.revokeObjectURL(url);
+    toast('Couldn’t change the photo: ' + e.message, true);
+  } finally {
+    if (live) { live.classList.remove('busy'); label.textContent = 'Edit photo'; }
+  }
+}
+
 // =============================================================================================
 // Small dialogs (create playlist, add to playlist, confirm, import theme)
 // =============================================================================================
@@ -1689,8 +1772,13 @@ async function render() {
 const alive = (tok) => tok === viewTok;
 function maybeAutoplay(tracks, ctx) { if (S.autoplay) { S.autoplay = false; playFrom(tracks, 0, ctx); } }
 
-function heroEl({ art, artNode, type, title, sub, round }) {
-  const a = artNode || imgEl(art, 'hero-art' + (round ? ' round-art' : ''));
+function heroEl({ art, artNode, type, title, sub, round, editArt }) {
+  // editArt: your own playlist's cover, with an "Edit photo" veil on hover
+  const a = artNode || (editArt
+    ? h('button', { class: 'hero-art art-edit', title: 'Edit photo', 'aria-label': 'Edit photo', onclick: (e) => editArt(e.currentTarget) },
+      imgEl(art, 'art-edit-img'),
+      h('span', { class: 'art-edit-veil' }, h('span', { class: 'art-edit-ic' }, ic('camera')), h('b', { class: 'art-edit-label', text: 'Edit photo' })))
+    : imgEl(art, 'hero-art' + (round ? ' round-art' : '')));
   const el = h('div', { class: 'hero' }, a, h('div', { class: 'hero-meta' }, h('div', { class: 'hero-type' }, ...[].concat(type)), h('div', { class: 'hero-title', text: title }), h('div', { class: 'hero-sub' }, ...[].concat(sub || []))));
   if (art) dominant(art).then((c) => { if (c) el.style.setProperty('--hero', c.join(', ')); });
   return el;
@@ -2049,7 +2137,7 @@ const VIEWS = {
     if (p.permalink_url) extra.push(h('button', { class: 'iconbtn', title: 'Open on SoundCloud', onclick: () => sendIpc('open:' + p.permalink_url) }, ic('ext')));
     const owner = p.user ? h('b', { class: 'linky', text: p.user.username || 'SoundCloud', onclick: () => go({ v: 'user', id: p.user.id }) }) : h('b', { text: 'SoundCloud' });
     el.replaceChildren(
-      heroEl({ art, type, title: p.title || 'Untitled', sub: [owner, ` • ${tracks.length} songs, ${fmtTotal(tracks)}`] }),
+      heroEl({ art, type, title: p.title || 'Untitled', sub: [owner, ` • ${tracks.length} songs, ${fmtTotal(tracks)}`], editArt: mine ? (btn) => editPlaylistPhoto(p, btn) : null }),
       actionsEl(tracks, ctx, extra),
       tracks.length || !mine ? trackList(tracks, ctx, null, { date: 'Released' })
         : h('div', { class: 'empty' }, ic('queue'), h('h3', { text: 'This playlist is empty' }), h('p', { text: 'Right-click any song (or use its ⋯ button) and pick “Add to playlist”.' })));
@@ -2414,6 +2502,7 @@ function playlistMenu(e, p) {
     canSave || isMine(p) ? h('hr') : null,
     canSave ? menuItem(saved ? 'saved' : 'save', saved ? 'Remove from your library' : 'Save to your library', () => toggleSavePlaylist(p)) : null,
     !repostBlock(p) ? menuItem('repost', isReposted(p) ? 'Remove repost' : 'Repost', () => toggleRepost(p)) : null,
+    isMine(p) ? menuItem('camera', 'Edit photo…', () => editPlaylistPhoto(p)) : null,
     isMine(p) ? menuItem(p.sharing === 'private' ? 'globe' : 'lock', p.sharing === 'private' ? 'Make public…' : 'Make private', () => setPlaylistSharing(p, p.sharing !== 'private')) : null,
     p.user ? menuItem('user', 'Go to ' + (p.user.username || 'owner'), () => go({ v: 'user', id: p.user.id })) : null,
     p.permalink_url ? menuItem('ext', 'Open on SoundCloud', () => sendIpc('open:' + p.permalink_url)) : null,

@@ -51,7 +51,7 @@
 - **Rate songs 1–5 stars**; they sort themselves into private SoundCloud playlists
 - Ratings **sync both ways**: songs you add, move or remove in those playlists on SoundCloud show up here
 - Stars **blink on hover**, wanted-level style (can be turned off)
-- **Create, rename and delete playlists**; add and remove songs; make them public or private
+- **Create, rename and delete playlists**; add and remove songs; make them public or private; change their photo
 - **Folders** for your playlists: name them, drag playlists in (kept on this PC)
 - **Save** other people's playlists to your library
 
