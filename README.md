@@ -30,6 +30,8 @@
 - **Audio quality setting**: Best available (AAC 256 kbps with Go+), Standard or Data saver
 - **16-band EQ** with presets from [squig.link](https://squig.link) and a limiter
 - **Adaptive colours** that follow the cover art
+- **Timed comments** under the progress bar that pop up as the song reaches them; press **C** to comment at the current moment
+- **Your stats** in Settings → Account: hours in Cloudwave, listening time, most played songs and artists (kept on your PC)
 - **Discord status**: "Listening to Cloudwave" with song, cover and a Listen button
 
 </td>
@@ -50,6 +52,7 @@
 ### ⭐ Ratings and playlists
 - **Rate songs 1–5 stars**; they sort themselves into private SoundCloud playlists
 - Ratings **sync both ways**: songs you add, move or remove in those playlists on SoundCloud show up here
+- A smart **4★ and up** playlist on SoundCloud keeps every song you rated 4 or 5 (private unless you share it)
 - Stars **blink on hover**, wanted-level style (can be turned off)
 - **Create, rename and delete playlists**; add and remove songs; make them public or private; change their photo
 - **Folders** for your playlists: name them, drag playlists in (kept on this PC)
@@ -150,6 +153,8 @@ Releases are built by [GitHub Actions](.github/workflows/release.yml) from the t
 - Everything from SoundCloud is shown as text, never as HTML. Shared theme codes are strictly validated.
 - Background pictures are decoded and re-encoded before they're saved, so only plain pixels are kept (no metadata,
   no scripts). They stay in `%APPDATA%\Cloudwave\themes` and are only shared when you save a theme file.
+- Listening stats are counted on your PC (`%APPDATA%\Cloudwave\stats-*.json`) and never sent anywhere.
+- Comments are posted only when you press Post, as plain text (1–1000 characters), and you can delete your own.
 - The Discord status is **off by default** and only talks to the Discord app on your PC.
 - The update check only asks this repository's GitHub releases. An update is installed only when you click
   **Update now**, and only if it's newer, has the size GitHub lists and matches the SHA-256 checksum GitHub

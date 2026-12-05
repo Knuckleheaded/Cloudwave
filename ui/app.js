@@ -396,7 +396,7 @@ function parseThemeFile(txt) {
 }
 const FONTS = ['Segoe UI Variable Text', 'Segoe UI', 'Bahnschrift', 'Cascadia Code', 'Consolas', 'Georgia', 'Trebuchet MS', 'Verdana', 'Candara', 'Corbel', 'Franklin Gothic Medium', 'Arial Black', 'Ink Free', 'Segoe Print', 'Comic Sans MS'];
 
-const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true, starBlink: true, see: 0 };
+const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true, starBlink: true, see: 0, comments: true };
 const saved = store.get('cw.settings', {}) || {};
 const S = {
   me: null, liked: new Set(), ratings: {}, ratedPl: {}, retiredPl: [], playlists: [], savedPl: new Set(), following: null,
@@ -586,7 +586,7 @@ function rate(t, n) {
       toast('Rating failed: ' + e.message, true);
     }
     renderRatedSidebar();
-    if (S.route.v === 'rated' && (S.route.n === n || S.route.n === prev)) render();
+    if (S.route.v === 'rated' && (S.route.n === n || S.route.n === prev || (S.route.n === TOP && (n >= 4) !== (prev >= 4)))) render();
   });
 }
 async function loadRatings() {
@@ -709,29 +709,35 @@ async function toggleRepost(x) {
     toast('Couldn’t update the repost: ' + e.message, true);
   } finally { repostBusy.delete(key); }
 }
-// The "You reposted …" notification that drops in at the top, with Undo.
+// The notification that drops in at the top ("You reposted …", "You commented …"), with Undo.
 let bannerTimer = 0;
-function repostBanner(x, on) {
+function notifyBanner({ art, ph, badge, kicker, title, sub, removed, undo }) {
   let box = $('#notify');
   if (!box) { box = h('div', { id: 'notify' }); document.body.append(box); }
   clearTimeout(bannerTimer);
-  const pl = repostKind(x) === 'playlist';
-  const art = pl ? plArt(x, 't300x300') : tArt(x, 't300x300');
-  const by = pl ? (x.user && x.user.username) || '' : tArtist(x);
   let card = null;
   const hide = () => { clearTimeout(bannerTimer); if (!card || !card.isConnected) return; card.classList.add('out'); const c = card; setTimeout(() => c.remove(), 320); };
   const arm = () => { clearTimeout(bannerTimer); bannerTimer = setTimeout(hide, 4200); };
-  card = h('div', { class: 'nf-card' + (on ? '' : ' removed'), role: 'status' },
-    h('div', { class: 'nf-art' }, art ? imgEl(art) : h('div', { class: 'nf-ph' }, ic(pl ? 'queue' : 'disc')), h('span', { class: 'nf-badge' }, ic('repost'))),
+  card = h('div', { class: 'nf-card' + (removed ? ' removed' : ''), role: 'status' },
+    h('div', { class: 'nf-art' }, art ? imgEl(art) : h('div', { class: 'nf-ph' }, ic(ph || 'disc')), h('span', { class: 'nf-badge' }, ic(badge))),
     h('div', { class: 'nf-text' },
-      h('span', { class: 'nf-kicker', text: on ? 'You reposted' : 'Repost removed' }),
-      h('b', { class: 'nf-title', text: x.title || (pl ? 'Playlist' : 'Song') }),
-      by ? h('span', { class: 'nf-sub', text: (pl ? 'Playlist by ' : '') + by }) : null),
-    h('button', { class: 'nf-undo', text: 'Undo', onclick: () => { hide(); toggleRepost(x); } }));
+      h('span', { class: 'nf-kicker', text: kicker }),
+      h('b', { class: 'nf-title', text: title }),
+      sub ? h('span', { class: 'nf-sub', text: sub }) : null),
+    undo ? h('button', { class: 'nf-undo', text: 'Undo', onclick: () => { hide(); undo(); } }) : null);
   card.addEventListener('mouseenter', () => clearTimeout(bannerTimer));
   card.addEventListener('mouseleave', arm);
   box.replaceChildren(card);
   arm();
+}
+function repostBanner(x, on) {
+  const pl = repostKind(x) === 'playlist';
+  const by = pl ? (x.user && x.user.username) || '' : tArtist(x);
+  notifyBanner({
+    art: pl ? plArt(x, 't300x300') : tArt(x, 't300x300'), ph: pl ? 'queue' : 'disc', badge: 'repost',
+    kicker: on ? 'You reposted' : 'Repost removed', title: x.title || (pl ? 'Playlist' : 'Song'),
+    sub: by ? (pl ? 'Playlist by ' : '') + by : '', removed: !on, undo: () => toggleRepost(x),
+  });
 }
 
 // Your playlists: one click to make private; making one public asks first, since everyone can
@@ -1293,6 +1299,7 @@ async function loadTrack(t, autoplay = true, startAt = 0) {
       if (f) { Object.assign(t, f); full = t; }
     }
     if (id !== P.loadId) return;
+    paintCommentBtn(); // whether comments are allowed is only known now for some songs
     const cands = rankTranscodings(full);
     if (!cands.length) throw new Error(full.policy === 'BLOCK' ? 'not available in your region' : 'no playable stream');
     // If SoundCloud refuses one stream, fall back to the next best instead of skipping the song.
@@ -1478,6 +1485,7 @@ function updateNowPlaying() {
   paintLikes();
   paintReposts();
   repaintStars();
+  if (CM.tid !== Number(t && t.id)) { closeComposer(false); loadComments(t); }
   markPlaying();
   renderNpInfo();
   renderQueuePanel();
@@ -1703,6 +1711,314 @@ function updateProgress() {
 for (const ev of ['timeupdate', 'durationchange', 'seeking', 'seeked', 'emptied', 'loadedmetadata', 'progress']) audio.addEventListener(ev, updateProgress);
 
 // =============================================================================================
+// Timed comments: avatars under the progress bar, a bubble as the song reaches each one, and
+// posting your own at the current moment. Comment text is only ever shown with textContent.
+// =============================================================================================
+const CM = { tid: 0, list: [], cache: new Map(), loadId: 0, lastMs: -1, popTimer: 0, hover: false, composer: null };
+const CM_PAGES = 3;      // up to 600 comments per song
+const CM_DOT = 15;       // px per avatar slot under the bar
+const CM_LIVE_MS = 3800; // how long a comment stays up while playing
+function cmNorm(c) {
+  const ts = Number(c && c.timestamp);
+  // untimed comments (null / Infinity) have no place on the bar
+  if (!c || !Number.isSafeInteger(Number(c.id)) || !Number.isFinite(ts) || ts < 0) return null;
+  const u = c.user || {};
+  return { id: Number(c.id), ts, body: String(c.body || '').slice(0, 1000), user: { id: Number(u.id) || 0, name: String(u.username || 'SoundCloud user').slice(0, 100), av: typeof u.avatar_url === 'string' ? u.avatar_url : '' } };
+}
+const cmMine = (c) => !!(S.me && c.user.id === S.me.id);
+async function loadComments(t) {
+  const id = ++CM.loadId;
+  const key = t ? Number(t.id) : 0;
+  CM.tid = key; CM.list = []; CM.lastMs = -1;
+  hideCmPop(true);
+  renderCmMarkers();
+  paintCommentBtn();
+  if (!key || !S.me || !S.set.comments || t.commentable === false) return;
+  let list = CM.cache.get(key);
+  if (!list) {
+    list = [];
+    try {
+      let next = `/tracks/${key}/comments?threaded=0&filter_replies=false&limit=200&offset=0&linked_partitioning=1`;
+      for (let i = 0; next && i < CM_PAGES; i++) {
+        const d = await api(next);
+        if (id !== CM.loadId) return;
+        for (const c of (d && d.collection) || []) { const n = cmNorm(c); if (n) list.push(n); }
+        next = d && d.next_href ? pathOf(d.next_href) : null;
+      }
+    } catch (e) { if (id === CM.loadId) logUi('comments: ' + (e.message || e)); if (!list.length) return; }
+    list.sort((a, b) => a.ts - b.ts);
+    CM.cache.set(key, list);
+    if (CM.cache.size > 20) CM.cache.delete(CM.cache.keys().next().value);
+  }
+  if (id !== CM.loadId) return;
+  CM.list = list;
+  renderCmMarkers();
+}
+// One avatar per slot under the bar (yours win their slot); a number shows how many share it.
+function renderCmMarkers() {
+  const layer = $('#cm-layer');
+  const dur = curDur() * 1000;
+  if (!CM.list.length || !(dur > 0) || !S.set.comments) { layer.replaceChildren(); layer.hidden = true; return; }
+  const slots = Math.max(8, Math.floor(($('#seek').clientWidth || 400) / CM_DOT));
+  const groups = new Map();
+  for (const c of CM.list) {
+    if (c.ts > dur) continue;
+    const k = Math.min(slots - 1, Math.floor((c.ts / dur) * slots));
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(c);
+  }
+  const nodes = [];
+  for (const g of groups.values()) {
+    const face = g.find(cmMine) || g[0];
+    const dot = h('span', { class: 'cm-dot' + (g.some(cmMine) ? ' mine' : '') }, imgEl(artUrl(face.user.av, 'small')), g.length > 1 ? h('i', { text: g.length > 99 ? '99+' : String(g.length) }) : null);
+    dot.style.left = ((g[0].ts / dur) * 100).toFixed(3) + '%';
+    dot.addEventListener('pointerenter', () => { CM.hover = true; showCmPop(g, g[0].ts / dur, false); });
+    dot.addEventListener('pointerleave', () => { CM.hover = false; hideCmPopSoon(); });
+    nodes.push(dot);
+  }
+  layer.replaceChildren(...nodes);
+  layer.hidden = false;
+}
+// The bubble above the bar: hovering a marker (up to 4 comments there, yours deletable) or live
+// while playing. It's anchored at the comment's spot and slides inward near the ends.
+function showCmPop(group, pct, live) {
+  const pop = $('#cm-pop');
+  clearTimeout(CM.popTimer);
+  const items = live ? group.slice(-2) : group.slice(0, 4);
+  pop.replaceChildren(...items.map((c) => h('div', { class: 'cm-item', title: live ? null : `Play from ${fmtTime(c.ts)}`, onclick: live ? null : () => seekTo(c.ts / 1000) },
+    imgEl(artUrl(c.user.av, 'small'), 'cm-av'),
+    h('div', { class: 'cm-txt' },
+      h('div', { class: 'cm-head' }, h('b', { text: c.user.name }), h('span', { class: 'cm-ts', text: fmtTime(c.ts) })),
+      h('div', { class: 'cm-body', text: c.body })),
+    !live && cmMine(c) ? h('button', { class: 'cm-del', title: 'Delete your comment', onclick: (e) => { e.stopPropagation(); deleteComment(c, true); } }, ic('trash')) : null)),
+  ...(!live && group.length > 4 ? [h('div', { class: 'cm-more', text: `+${group.length - 4} more here` })] : []));
+  pct = clamp(pct, 0, 1);
+  pop.style.left = (pct * 100).toFixed(3) + '%';
+  pop.style.setProperty('--cm-x', `-${(pct * 100).toFixed(1)}%`);
+  pop.classList.toggle('live', live);
+  pop.classList.add('show');
+  $('#seek').classList.add('cm-on');
+  if (live) CM.popTimer = setTimeout(() => hideCmPop(), CM_LIVE_MS);
+}
+function hideCmPop(now) {
+  clearTimeout(CM.popTimer);
+  const pop = $('#cm-pop');
+  pop.classList.remove('show');
+  $('#seek').classList.remove('cm-on');
+  if (now) pop.replaceChildren();
+}
+function hideCmPopSoon() { clearTimeout(CM.popTimer); CM.popTimer = setTimeout(() => { if (!CM.hover) hideCmPop(); }, 220); }
+// While playing normally, pop up the comments the song just reached (not after a seek or jump).
+function cmTick() {
+  const now = audio.currentTime * 1000, prev = CM.lastMs;
+  CM.lastMs = now;
+  if (!CM.list.length || !S.set.comments || audio.paused || seekDrag != null || CM.hover || CM.composer) return;
+  if (prev < 0 || now <= prev || now - prev > 1500) return;
+  const hits = [];
+  for (const c of CM.list) { if (c.ts > now) break; if (c.ts > prev) hits.push(c); }
+  const dur = curDur() * 1000;
+  if (hits.length && dur > 0) showCmPop(hits, hits[hits.length - 1].ts / dur, true);
+}
+audio.addEventListener('timeupdate', cmTick);
+audio.addEventListener('durationchange', () => renderCmMarkers());
+window.addEventListener('resize', debounce(() => renderCmMarkers(), 200));
+
+function paintCommentBtn() {
+  const t = S.current, b = $('#btn-comment');
+  const off = !t || !S.me || t.commentable === false;
+  b.disabled = off;
+  b.title = t && t.commentable === false ? 'Comments are turned off for this song' : 'Comment at this moment (C)';
+  b.classList.toggle('on', !!CM.composer);
+}
+// The composer opens on the bar at the moment you're at, like a comment that's about to land
+// there. Your comment is public on SoundCloud; Enter posts it, Esc closes.
+function openComposer() {
+  const t = S.current;
+  if (!t || !S.me) return;
+  if (t.commentable === false) { toast('Comments are turned off for this song', true); return; }
+  if (CM.composer) { CM.composer.input.focus(); return; }
+  const ts = Math.round((P.resume ? P.resume.pos : audio.currentTime) * 1000) || 0;
+  const dur = curDur() * 1000, pct = dur > 0 ? clamp(ts / dur, 0, 1) : 0;
+  hideCmPop(true);
+  const input = h('input', { class: 'cm-input', maxlength: '1000', placeholder: `Say something at ${fmtTime(ts)}…`, spellcheck: 'true', 'aria-label': 'Your comment' });
+  const send = h('button', { class: 'cm-send', title: 'Post (Enter)', disabled: true }, ic('send'));
+  const count = h('span', { class: 'cm-count' });
+  const box = h('div', { class: 'cm-compose', onclick: (e) => e.stopPropagation(), onpointerdown: (e) => e.stopPropagation() },
+    h('div', { class: 'cm-compose-head' },
+      imgEl(artUrl(S.me.avatar_url, 'small'), 'cm-av'),
+      h('span', { class: 'cm-at' }, ic('clock'), fmtTime(ts)),
+      h('span', { class: 'cm-on-track', text: t.title || '' }),
+      h('button', { class: 'cm-x', title: 'Close (Esc)', onclick: () => closeComposer(true) }, ic('x'))),
+    h('div', { class: 'cm-row' }, input, send),
+    h('div', { class: 'cm-foot' }, h('span', {}, ic('globe'), 'Public on SoundCloud'), count));
+  const ghost = h('span', { class: 'cm-dot ghost' }, imgEl(artUrl(S.me.avatar_url, 'small')));
+  ghost.style.left = (pct * 100).toFixed(3) + '%';
+  box.style.left = (pct * 100).toFixed(3) + '%';
+  box.style.setProperty('--cm-x', `-${(pct * 100).toFixed(1)}%`);
+  const seek = $('#seek');
+  seek.append(box, ghost);
+  $('#cm-layer').hidden = false;
+  CM.composer = { t, ts, input, box, ghost, busy: false };
+  const update = () => {
+    const n = input.value.trim().length;
+    send.disabled = !n || CM.composer.busy;
+    count.textContent = input.value.length > 900 ? `${1000 - input.value.length} left` : '';
+  };
+  input.addEventListener('input', update);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); submitComment(); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeComposer(true); }
+  });
+  send.onclick = submitComment;
+  requestAnimationFrame(() => box.classList.add('show'));
+  paintCommentBtn();
+  input.focus();
+}
+// Closes the composer. Something already typed is kept unless it's an explicit close.
+function closeComposer(force) {
+  const c = CM.composer;
+  if (!c || c.busy || (!force && c.input.value.trim())) return;
+  CM.composer = null;
+  c.box.classList.remove('show');
+  c.ghost.remove();
+  setTimeout(() => c.box.remove(), 160);
+  if (!CM.list.length) $('#cm-layer').hidden = true;
+  paintCommentBtn();
+}
+async function submitComment() {
+  const c = CM.composer;
+  if (!c || c.busy) return;
+  const body = c.input.value.replace(/\s+/g, ' ').trim();
+  if (!body) return;
+  c.busy = true;
+  c.box.classList.add('busy');
+  c.input.disabled = true;
+  try {
+    const r = await post('/comment', { track: Number(c.t.id), body, timestamp: c.ts });
+    const n = cmNorm(r) || cmNorm({ id: r && r.id, body, timestamp: c.ts });
+    if (n) {
+      if (!n.user.id) n.user = { id: S.me.id, name: S.me.username || 'You', av: S.me.avatar_url || '' };
+      const list = CM.cache.get(Number(c.t.id)) || [];
+      list.push(n);
+      list.sort((a, b) => a.ts - b.ts);
+      CM.cache.set(Number(c.t.id), list);
+      if (CM.tid === Number(c.t.id)) { CM.list = list; }
+    }
+    c.busy = false;
+    closeComposer(true);
+    renderCmMarkers();
+    notifyBanner({ art: tArt(c.t, 't300x300'), badge: 'comment', kicker: `You commented at ${fmtTime(c.ts)}`, title: body, sub: c.t.title || '', undo: n ? () => deleteComment(n, false) : null });
+  } catch (e) {
+    c.busy = false;
+    c.box.classList.remove('busy');
+    c.input.disabled = false;
+    c.input.focus();
+    c.input.dispatchEvent(new Event('input'));
+    toast('Couldn’t post your comment: ' + e.message, true);
+  }
+}
+// =============================================================================================
+// Local stats: time in the app, listening time, most played songs and artists. Counted here
+// and saved to %APPDATA%\Cloudwave\stats-<account>.json; never sent anywhere.
+// =============================================================================================
+const STATS = { d: null, dirty: false, appT: 0, lt: 0, cur: null, saving: null };
+const STATS_MAX_TRACKS = 3000, STATS_MAX_ARTISTS = 1500, STATS_MAX_DAYS = 400;
+const statsBlank = () => ({ v: 1, since: Date.now(), appMs: 0, listenMs: 0, plays: 0, days: {}, tracks: {}, artists: {} });
+const dayKey = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+// Whatever is in the file is checked field by field; anything odd is dropped, not trusted.
+function sanitizeStats(x) {
+  const o = statsBlank();
+  if (!x || typeof x !== 'object' || x.v !== 1) return o;
+  const n = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : 0);
+  const s = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
+  const id = (k) => /^\d{1,20}$/.test(k);
+  o.since = n(x.since) || Date.now();
+  o.appMs = n(x.appMs); o.listenMs = n(x.listenMs); o.plays = n(x.plays);
+  if (x.days && typeof x.days === 'object') for (const [k, v] of Object.entries(x.days)) if (/^\d{4}-\d{2}-\d{2}$/.test(k)) o.days[k] = n(v);
+  if (x.tracks && typeof x.tracks === 'object') for (const [k, v] of Object.entries(x.tracks)) if (id(k) && v && typeof v === 'object') o.tracks[k] = { n: n(v.n), ms: n(v.ms), t: s(v.t, 200), a: s(v.a, 100), u: id(String(v.u)) ? String(v.u) : '', art: s(v.art, 400) };
+  if (x.artists && typeof x.artists === 'object') for (const [k, v] of Object.entries(x.artists)) if (id(k) && v && typeof v === 'object') o.artists[k] = { n: n(v.n), ms: n(v.ms), name: s(v.name, 100), av: s(v.av, 400) };
+  return o;
+}
+async function loadStats() {
+  STATS.d = null;
+  try { STATS.d = sanitizeStats(await getJSON('/stats')); } catch { return; } // unreadable: count nothing rather than overwrite it
+  STATS.appT = performance.now();
+}
+// Keeps the file small: the most-listened entries and the last 400 days.
+function pruneStats(d) {
+  const trim = (obj, max) => { const k = Object.keys(obj); if (k.length <= max) return; k.sort((a, b) => obj[b].ms - obj[a].ms).slice(max).forEach((x) => delete obj[x]); };
+  trim(d.tracks, STATS_MAX_TRACKS);
+  trim(d.artists, STATS_MAX_ARTISTS);
+  const days = Object.keys(d.days).sort();
+  days.slice(0, Math.max(0, days.length - STATS_MAX_DAYS)).forEach((k) => delete d.days[k]);
+}
+function statsAppTick() {
+  const now = performance.now(), dt = now - STATS.appT;
+  STATS.appT = now;
+  // ticks are 30 s apart; a bigger gap means the PC slept, which isn't time in the app
+  if (STATS.d && dt > 0 && dt < 120000) { STATS.d.appMs += dt; STATS.dirty = true; }
+}
+// Listening time from <audio>'s own progress events (~4 per second while playing). A play counts
+// once you've heard 30 s of a song (or half of a shorter one).
+function statsListen() {
+  const now = performance.now(), dt = now - STATS.lt;
+  STATS.lt = now;
+  const d = STATS.d, t = S.current;
+  if (!d || !t || !t.id || audio.paused || seekDrag != null || dt <= 0 || dt > 3000) return;
+  if (!STATS.cur || STATS.cur.load !== P.loadId || STATS.cur.id !== t.id) STATS.cur = { load: P.loadId, id: t.id, ms: 0, counted: false };
+  const key = String(t.id), uid = t.user && t.user.id ? String(t.user.id) : '';
+  const tr = d.tracks[key] || (d.tracks[key] = { n: 0, ms: 0, t: '', a: '', u: '', art: '' });
+  tr.ms += dt; tr.t = String(t.title || '').slice(0, 200); tr.a = tArtist(t).slice(0, 100); tr.u = uid;
+  tr.art = typeof t.artwork_url === 'string' ? t.artwork_url.slice(0, 400) : '';
+  let ar = null;
+  if (uid) {
+    ar = d.artists[uid] || (d.artists[uid] = { n: 0, ms: 0, name: '', av: '' });
+    ar.ms += dt; ar.name = String((t.user && t.user.username) || tr.a).slice(0, 100);
+    ar.av = typeof t.user.avatar_url === 'string' ? t.user.avatar_url.slice(0, 400) : '';
+  }
+  d.listenMs += dt;
+  const day = dayKey();
+  d.days[day] = (d.days[day] || 0) + dt;
+  STATS.cur.ms += dt;
+  const need = Math.min(30000, (tDur(t) || 60000) / 2);
+  if (!STATS.cur.counted && STATS.cur.ms >= need) { STATS.cur.counted = true; tr.n++; d.plays++; if (ar) ar.n++; }
+  STATS.dirty = true;
+}
+audio.addEventListener('timeupdate', statsListen);
+// repeat-one restarts the same load: that's a new play
+audio.addEventListener('seeked', () => { if (STATS.cur && audio.currentTime < 1) STATS.cur = null; });
+function saveStats() {
+  if (!STATS.d || !STATS.dirty) return Promise.resolve();
+  if (STATS.saving) return STATS.saving;
+  pruneStats(STATS.d);
+  STATS.dirty = false;
+  STATS.saving = fetch('/stats', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(STATS.d), keepalive: true })
+    .then((r) => { if (!r.ok) STATS.dirty = true; })
+    .catch(() => { STATS.dirty = true; })
+    .finally(() => { STATS.saving = null; });
+  return STATS.saving;
+}
+setInterval(statsAppTick, 30000);
+setInterval(saveStats, 60000);
+function fmtHours(ms) {
+  const m = Math.floor((Number(ms) || 0) / 60000);
+  if (m < 1) return 'under a minute';
+  const hh = Math.floor(m / 60);
+  return hh ? `${hh.toLocaleString()} h ${m % 60} min` : `${m} min`;
+}
+
+async function deleteComment(c, ask) {
+  if (ask && !(await confirmDialog('Delete your comment?', `“${c.body.length > 120 ? c.body.slice(0, 120) + '…' : c.body}” will be removed from SoundCloud.`, 'Delete', true))) return;
+  try {
+    await post('/comment/delete', { id: c.id });
+    for (const [k, list] of CM.cache) { const i = list.indexOf(c); if (i >= 0) { list.splice(i, 1); if (k === CM.tid) CM.list = list; } }
+    hideCmPop(true);
+    renderCmMarkers();
+    toast('Comment deleted');
+  } catch (e) { toast('Couldn’t delete the comment: ' + e.message, true); }
+}
+
+// =============================================================================================
 // Sliders (seek + volume)
 // =============================================================================================
 function hSlider(el, { onMove, onCommit, onHover }) {
@@ -1893,11 +2209,16 @@ function userCard(u) {
   return h('button', { class: 'card-tile circle', onclick: () => go({ v: 'user', id: u.id }) }, imgEl(artUrl(u.avatar_url, 't300x300'), 'ct-art'), h('div', { class: 'ct-title', text: u.username }), h('div', { class: 'ct-sub', text: `${fmtCount(u.followers_count)} followers` }));
 }
 const likedArt = (cls = 'sb-art') => h('div', { class: cls + ' liked-art' }, ic('heart'));
-const ratedArt = (n, cls = 'sb-art') => h('div', { class: cls + ' rated-art' }, String(n), ic('star'));
+// n is 1–5, or TOP for the smart "4★ and up" playlist (every song rated 4 or 5)
+const TOP = 'top';
+const TOP_NAME = '4★ and up';
+const ratedArt = (n, cls = 'sb-art') => h('div', { class: cls + ' rated-art' + (n === TOP ? ' top' : '') }, n === TOP ? '4+' : String(n), ic('star'));
+const ratedName = (n) => n === TOP ? TOP_NAME : `${'★'.repeat(n)} Rated ${n}/5`;
 function tile(art, title, open, play) {
   return h('button', { class: 'tile', onclick: open }, art, h('span', { class: 'tile-title', text: title }), h('span', { class: 'mini-play', onclick: (e) => { e.stopPropagation(); play(); } }, ic('play')));
 }
-const ratedIds = (n) => Object.keys(S.ratings).filter((k) => S.ratings[k] === n);
+const inRated = (n, r) => (n === TOP ? r >= 4 : r === n);
+const ratedIds = (n) => Object.keys(S.ratings).filter((k) => inRated(n, S.ratings[k]));
 
 const PROFILE_TABS = [['tracks', 'Tracks'], ['popular', 'Popular'], ['albums', 'Albums'], ['playlists', 'Playlists'], ['reposts', 'Reposts'], ['likes', 'Likes'], ['following', 'Following'], ['followers', 'Followers']];
 const SEARCH_TABS = [['all', 'All'], ['tracks', 'Songs'], ['albums', 'Albums'], ['playlists', 'Playlists'], ['users', 'People']];
@@ -1990,7 +2311,7 @@ const VIEWS = {
     const tiles = h('div', { class: 'tiles' });
     pad.append(tiles);
     tiles.append(tile(likedArt(), 'Liked Songs', () => go({ v: 'liked' }), () => go({ v: 'liked' }, true)));
-    for (const n of [5, 4, 3, 2, 1]) if (ratedIds(n).length) tiles.append(tile(ratedArt(n), `${'★'.repeat(n)} Rated ${n}/5`, () => go({ v: 'rated', n }), () => go({ v: 'rated', n }, true)));
+    for (const n of [TOP, 5, 4, 3, 2, 1]) if (ratedIds(n).length) tiles.append(tile(ratedArt(n), ratedName(n), () => go({ v: 'rated', n }), () => go({ v: 'rated', n }, true)));
     S.playlists.slice(0, 6).forEach((p) => tiles.append(tile(imgEl(artUrl(p.artwork_url || p.calculated_artwork_url, 'large'), 'sb-art'), p.title || 'Playlist', () => go({ v: 'playlist', id: plKey(p) }), () => go({ v: 'playlist', id: plKey(p) }, true))));
 
     // Discover shelves, in SoundCloud's order. Each slot fills in independently; empty or
@@ -2064,27 +2385,42 @@ const VIEWS = {
   },
 
   async rated(el, tok, v) {
-    const n = clamp(Number(v.n) || 5, 1, 5);
-    const ctx = { name: `${'★'.repeat(n)} Rated ${n}/5`, route: { v: 'rated', n } };
+    const top = v.n === TOP;
+    const n = top ? TOP : clamp(Number(v.n) || 5, 1, 5);
+    const ctx = { name: ratedName(n), route: { v: 'rated', n } };
     el.append(spinnerBox());
     // pick up changes made on SoundCloud first, then show the songs in the playlist's order there
     await syncRatings(false);
     if (!alive(tok)) return;
     let ids = ratedIds(n).map(Number);
     const plId = S.ratedPl[String(n)];
+    let pl = null;
     if (plId) {
       try {
-        const p = await api('/playlists/' + Number(plId));
-        const order = ((p && p.tracks) || []).map((x) => Number(x.id)).filter((id) => S.ratings[String(id)] === n);
+        pl = await api('/playlists/' + Number(plId));
+        const order = ((pl && pl.tracks) || []).map((x) => Number(x.id)).filter((id) => inRated(n, S.ratings[String(id)]));
         ids = order.concat(ids.filter((id) => !order.includes(id)));
       } catch { /* offline: local order */ }
     }
     const tracks = await hydrate(ids.map((id) => ({ id })));
     if (!alive(tok)) return;
     const pid = S.ratedPl[String(n)];
+    const isPublic = top && pl && pl.sharing === 'public';
+    const openPl = async () => { try { const p = pl || await api('/playlists/' + Number(pid)); if (p && p.permalink_url) sendIpc('open:' + p.permalink_url); } catch (e) { toast(e.message, true); } };
     const sync = pid
-      ? h('button', { class: 'pill ok', title: 'Open the private playlist on SoundCloud', onclick: async () => { try { const p = await api('/playlists/' + Number(pid)); if (p && p.permalink_url) sendIpc('open:' + p.permalink_url); } catch (e) { toast(e.message, true); } } }, ic('lock'), 'Synced · private on SoundCloud')
-      : h('span', { class: 'pill' }, ic('lock'), 'Private playlist is created on your first rating');
+      ? h('button', { class: 'pill ok', title: `Open the ${isPublic ? '' : 'private '}playlist on SoundCloud`, onclick: openPl }, ic(isPublic ? 'globe' : 'lock'), `Synced · ${isPublic ? 'public' : 'private'} on SoundCloud`)
+      : h('span', { class: 'pill' }, ic('lock'), top ? 'Private playlist is created with your first 4 or 5-star rating' : 'Private playlist is created on your first rating');
+    // the smart playlist starts private; it's the one managed playlist you may share
+    const share = top && pl ? h('button', { class: 'pill', title: isPublic ? 'Only you will see it' : 'Anyone can find it on your profile', onclick: async (e) => {
+      const btn = e.currentTarget;
+      if (!isPublic && !(await confirmDialog('Make 4★ and up public?', 'Anyone will be able to find and play it on SoundCloud, and it will show on your profile. It keeps updating with your ratings.', 'Make public'))) return;
+      btn.disabled = true;
+      try {
+        await (rateChain = rateChain.then(() => post('/ratings/top/sharing', { sharing: isPublic ? 'private' : 'public' })));
+        toast(`${TOP_NAME} is now ${isPublic ? 'private' : 'public'}`);
+        if (alive(tok)) render();
+      } catch (err) { btn.disabled = false; toast('Couldn’t change privacy: ' + err.message, true); }
+    } }, ic(isPublic ? 'lock' : 'globe'), isPublic ? 'Make private' : 'Make public') : null;
     // duplicates that sync merged are left on SoundCloud until you choose to delete them
     const dupes = (S.retiredPl || []).length;
     const cleanup = dupes ? h('button', { class: 'pill', title: 'Their songs are already in your rating playlists', onclick: async (e) => {
@@ -2102,8 +2438,9 @@ const VIEWS = {
       if (S.retiredPl.length) btn.disabled = false; else btn.remove();
     } }, ic('trash'), `${dupes} old duplicate${dupes === 1 ? '' : 's'} on SoundCloud`) : null;
     el.replaceChildren(
-      heroEl({ artNode: ratedArt(n, 'hero-art'), type: ['Auto-sorted playlist'], title: `${n}-Star`, sub: [starsEl(() => n, null, 'big'), `${tracks.length} songs · ${fmtTotal(tracks)}`] }),
-      actionsEl(tracks, ctx, [sync, cleanup].filter(Boolean)),
+      heroEl({ artNode: ratedArt(n, 'hero-art'), type: [top ? 'Smart playlist · every song you rated 4 or 5' : 'Auto-sorted playlist'], title: top ? TOP_NAME : `${n}-Star`,
+        sub: [starsEl(() => (top ? 4 : n), null, 'big'), top ? 'and up · ' : '', `${tracks.length} songs · ${fmtTotal(tracks)}`] }),
+      actionsEl(tracks, ctx, [sync, share, cleanup].filter(Boolean)),
       trackList(tracks, ctx, null, { date: 'Released' }));
     maybeAutoplay(tracks, ctx);
   },
@@ -2325,10 +2662,12 @@ const routeKey = (v) => v.v === 'liked' ? 'liked' : v.v === 'rated' ? 'rated:' +
 function renderRatedSidebar() {
   const box = $('#sb-rated');
   if (!box) return;
-  box.replaceChildren(...[5, 4, 3, 2, 1].map((n) => {
-    const c = ratedIds(n).length;
+  box.replaceChildren(...[TOP, 5, 4, 3, 2, 1].map((n) => {
+    const c = ratedIds(n).length, songs = `${c} song${c === 1 ? '' : 's'}`;
     return h('button', { class: 'sb-item', dataset: { key: 'rated:' + n }, onclick: () => go({ v: 'rated', n }), oncontextmenu: (e) => { e.preventDefault(); go({ v: 'rated', n }, true); } },
-      ratedArt(n), h('div', { class: 'sb-meta' }, h('div', { class: 'sb-title', text: `${'★'.repeat(n)}${'☆'.repeat(5 - n)}  ${n}-Star` }), h('div', { class: 'sb-sub' }, ic('lock'), `Private · ${c} song${c === 1 ? '' : 's'}`)));
+      ratedArt(n), h('div', { class: 'sb-meta' },
+        h('div', { class: 'sb-title', text: n === TOP ? TOP_NAME : `${'★'.repeat(n)}${'☆'.repeat(5 - n)}  ${n}-Star` }),
+        n === TOP ? h('div', { class: 'sb-sub' }, ic('sparkle'), `Smart · ${songs}`) : h('div', { class: 'sb-sub' }, ic('lock'), `Private · ${songs}`)));
   }));
   paintNavActive();
 }
@@ -2873,6 +3212,7 @@ function appearanceTab(body) {
     toggleRow('Audio visualizer', 'Spectrum ring around the disc, bar meter and bass glow.', 'viz', wakeViz),
     toggleRow('Background motion', 'Slowly drifting ambient colour blobs.', 'motion'),
     toggleRow('Blinking stars', 'Rating stars flash like a wanted level when you hover or rate. Off: they just light up.', 'starBlink'),
+    toggleRow('Timed comments', 'Show SoundCloud comments under the progress bar and pop them up as the song reaches them.', 'comments', () => loadComments(S.current)),
     h('h4', { text: 'Performance' }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Visualizer frame rate' }), h('span', { text: '30 fps uses about half the CPU of 60 fps and looks nearly identical.' })), fpsSel),
     toggleRow('Eco mode in background', 'Pause the visualizer, spinning discs and animations while Cloudwave isn’t the focused window. Music keeps playing.', 'ecoBg', wakeViz),
@@ -3141,14 +3481,68 @@ function accountTab(body) {
     h('h3', { text: 'Account' }),
     h('div', { class: 'row' }, h('div', { style: 'display:flex;gap:14px;align-items:center' }, imgEl(artUrl(me.avatar_url, 't300x300'), 'acc-av'), h('div', { class: 'lbl' }, h('b', { text: me.username || '' }), h('span', { text: `${fmtCount(me.followers_count)} followers · ${fmtCount(me.followings_count)} following · ${fmtCount(me.track_count)} tracks` }))),
       me.permalink_url ? h('button', { class: 'btn small', onclick: () => sendIpc('open:' + me.permalink_url) }, ic('ext'), 'Profile') : null),
+    statsSection(),
     h('h4', { text: 'Star ratings' }),
-    h('p', { class: 'help', text: 'Each rating level has its own private SoundCloud playlist (★1–★5). Changing a rating moves the song between them; clearing it removes it. Ratings are also kept locally so they survive offline.' }),
-    h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Rated songs' }), h('span', { text: [5, 4, 3, 2, 1].map((n) => `${n}★ ${ratedIds(n).length}`).join(' · ') }))),
+    h('p', { class: 'help', text: `Each rating level has its own private SoundCloud playlist (★1–★5), and “${TOP_NAME}” collects every song rated 4 or 5. Changing a rating moves the song between them; clearing it removes it. Ratings are also kept locally so they survive offline.` }),
+    h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Rated songs' }), h('span', { text: [5, 4, 3, 2, 1].map((n) => `${n}★ ${ratedIds(n).length}`).join(' · ') + ` · ${TOP_NAME} ${ratedIds(TOP).length}` }))),
     h('h4', { text: 'Session' }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Sign out' }), h('span', { text: 'Deletes the encrypted session and wipes the sign-in browser profile.' })),
-      h('button', { class: 'btn danger', onclick: async () => { try { await post('/logout', {}); } catch { /* ignore */ } sendIpc('purge-login'); audio.pause(); closeModal(); S.me = null; showGate('Signed out. Restart Cloudwave to sign in with a different account.'); } }, 'Sign out')),
+      h('button', { class: 'btn danger', onclick: async () => { await saveStats(); STATS.d = null; try { await post('/logout', {}); } catch { /* ignore */ } sendIpc('purge-login'); audio.pause(); closeModal(); S.me = null; showGate('Signed out. Restart Cloudwave to sign in with a different account.'); } }, 'Sign out')),
   );
   $$('.acc-av', body).forEach((i) => { i.style.cssText = 'width:56px;height:56px;border-radius:50%'; });
+}
+// Settings → Account: your listening on this PC.
+function statsSection() {
+  const box = h('div', { class: 'stats' });
+  const paint = () => {
+    statsAppTick();
+    const d = STATS.d;
+    if (!d) { box.replaceChildren(h('h4', { text: 'Your stats' }), h('p', { class: 'help', text: S.me ? 'Your stats couldn’t be read right now; reopen Settings in a moment.' : 'Stats appear here once you’re signed in.' })); return; }
+    let week = 0;
+    for (let i = 0; i < 7; i++) week += d.days[dayKey(new Date(Date.now() - i * 864e5))] || 0;
+    // tiles round to whole hours past 10 h (the exact time is in the tooltip)
+    const short = (ms) => (ms >= 36e6 ? `${Math.floor(ms / 36e5).toLocaleString()} hours` : fmtHours(ms));
+    const tile = (icon, label, value, exact) => h('div', { class: 'stat-tile', title: exact || null }, h('span', { class: 'stat-ic' }, ic(icon)), h('div', {}, h('b', { text: value }), h('span', { text: label })));
+    const songs = Object.entries(d.tracks).filter(([, v]) => v.n > 0).sort((a, b) => b[1].n - a[1].n || b[1].ms - a[1].ms).slice(0, 5);
+    const artists = Object.entries(d.artists).filter(([, v]) => v.ms >= 60000).sort((a, b) => b[1].ms - a[1].ms).slice(0, 5);
+    const playTop = async (i) => {
+      try {
+        const list = await hydrate(songs.map(([id]) => ({ id: Number(id) })));
+        const idx = list.findIndex((t) => String(t.id) === songs[i][0]);
+        playFrom(list, Math.max(0, idx), { name: 'Your most played' });
+      } catch (e) { toast('Couldn’t play that: ' + e.message, true); }
+    };
+    const songRow = ([, v], i) => h('button', { class: 'stat-row', title: 'Play', onclick: () => playTop(i) },
+      h('span', { class: 'stat-rank', text: String(i + 1) }), imgEl(artUrl(v.art, 'large'), 'stat-art'),
+      h('div', { class: 'stat-meta' }, h('b', { text: v.t || 'Unknown song' }), h('span', { text: v.a })),
+      h('span', { class: 'stat-num', text: `${v.n} play${v.n === 1 ? '' : 's'}` }));
+    const artistRow = ([id, v], i) => h('button', { class: 'stat-row', title: 'Open profile', onclick: () => { closeModal(); go({ v: 'user', id: Number(id) }); } },
+      h('span', { class: 'stat-rank', text: String(i + 1) }), imgEl(artUrl(v.av, 'large'), 'stat-art round'),
+      h('div', { class: 'stat-meta' }, h('b', { text: v.name || 'Unknown artist' }), h('span', { text: `${v.n} play${v.n === 1 ? '' : 's'}` })),
+      h('span', { class: 'stat-num', text: fmtHours(v.ms) }));
+    const empty = (t) => h('p', { class: 'stat-empty', text: t });
+    box.replaceChildren(
+      h('h4', { text: 'Your stats' }),
+      h('p', { class: 'help', text: `Counted on this PC since ${new Date(d.since).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' })}. Never sent anywhere.` }),
+      h('div', { class: 'stat-tiles' },
+        tile('clock', 'in Cloudwave', short(d.appMs), fmtHours(d.appMs)),
+        tile('disc', 'listening', short(d.listenMs), fmtHours(d.listenMs)),
+        tile('play', 'songs played', Math.floor(d.plays).toLocaleString()),
+        tile('sparkle', 'this week', short(week), fmtHours(week))),
+      h('div', { class: 'stat-cols' },
+        h('div', {}, h('div', { class: 'stat-head', text: 'Most played songs' }), ...(songs.length ? songs.map(songRow) : [empty('Songs show up here after you’ve heard 30 seconds of them.')])),
+        h('div', {}, h('div', { class: 'stat-head', text: 'Top artists' }), ...(artists.length ? artists.map(artistRow) : [empty('Artists show up after a minute of listening.')]))),
+      h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Reset stats' }), h('span', { text: 'Starts counting from zero. Your ratings, likes and playlists aren’t touched.' })),
+        h('button', { class: 'btn small', onclick: async () => {
+          if (!(await confirmDialog('Reset your stats?', 'Time in Cloudwave, listening time, plays and your top songs and artists go back to zero. This can’t be undone.', 'Reset', true))) return;
+          STATS.d = statsBlank(); STATS.cur = null; STATS.dirty = true;
+          await saveStats();
+          paint();
+          toast('Stats reset');
+        } }, 'Reset')));
+  };
+  paint();
+  return box;
 }
 const DISCORD_STATUS = {
   off: ['', 'Off'],
@@ -3190,7 +3584,7 @@ function discordTab(body) {
   discordTab.paint = paint;
 }
 function keysTab(body) {
-  const keys = [['Space', 'Play / pause'], ['← / →', 'Seek 5 s (Shift: 30 s)'], ['↑ / ↓', 'Volume'], ['Ctrl + → / ←', 'Next / previous track'], ['1 – 5', 'Rate the current song'], ['0', 'Clear rating'], ['L', 'Like / unlike'], ['R', 'Repost / remove repost'], ['S', 'Shuffle'], ['Ctrl + R', 'Repeat mode'], ['M', 'Mute'], ['F', 'Immersive mode'], ['Q', 'Toggle now-playing panel'], ['Ctrl + K', 'Search'], ['Ctrl + ,', 'Settings'], ['Alt + ← / →', 'Back / forward'], ['Esc', 'Close dialogs']];
+  const keys = [['Space', 'Play / pause'], ['← / →', 'Seek 5 s (Shift: 30 s)'], ['↑ / ↓', 'Volume'], ['Ctrl + → / ←', 'Next / previous track'], ['1 – 5', 'Rate the current song'], ['0', 'Clear rating'], ['L', 'Like / unlike'], ['R', 'Repost / remove repost'], ['C', 'Comment at this moment'], ['S', 'Shuffle'], ['Ctrl + R', 'Repeat mode'], ['M', 'Mute'], ['F', 'Immersive mode'], ['Q', 'Toggle now-playing panel'], ['Ctrl + K', 'Search'], ['Ctrl + ,', 'Settings'], ['Alt + ← / →', 'Back / forward'], ['Esc', 'Close dialogs']];
   body.append(h('h3', { text: 'Keyboard shortcuts' }), h('p', { class: 'help', text: 'Media keys on your keyboard work too.' }), h('div', { class: 'kbd-list' }, ...keys.flatMap(([k, d]) => [h('kbd', { text: k }), h('span', { text: d })])));
 }
 function aboutTab(body) {
@@ -3387,6 +3781,7 @@ async function startApp(me) {
   if (me.avatar_url) av.src = artUrl(me.avatar_url, 'large');
   $('#username').textContent = me.username || '';
   paintLikes();
+  loadStats();
   await loadRatings();
   loadLiked();
   loadReposts();
@@ -3415,7 +3810,8 @@ function wire() {
   $$('.rz').forEach((r) => r.addEventListener('mousedown', (e) => { if (e.button === 0) { e.preventDefault(); sendIpc('resize:' + r.dataset.dir); } }));
   $('#win-min').onclick = () => sendIpc('min');
   $('#win-max').onclick = () => sendIpc('max');
-  $('#win-close').onclick = () => { saveLast(); sendIpc('close'); };
+  // stats are saved first (briefly: closing never waits more than 1.5 s for it)
+  $('#win-close').onclick = async () => { saveLast(); statsAppTick(); await Promise.race([saveStats(), new Promise((r) => setTimeout(r, 1500))]); sendIpc('close'); };
 
   // nav
   $('#nav-back').onclick = () => { if (S.hpos > 0) { S.hpos--; go(S.history[S.hpos], false, false); } };
@@ -3447,6 +3843,13 @@ function wire() {
   $('#btn-shuffle').onclick = () => setShuffle(!S.set.shuffle);
   $('#btn-repeat').onclick = cycleRepeat;
   $('#btn-repost').onclick = () => toggleRepost(S.current);
+  $('#btn-comment').onclick = () => (CM.composer ? closeComposer(true) : openComposer());
+  // the bubble sits inside the seek bar: its clicks are its own, not seeks
+  $('#cm-pop').addEventListener('pointerdown', (e) => e.stopPropagation());
+  $('#cm-pop').addEventListener('pointerenter', () => { CM.hover = true; clearTimeout(CM.popTimer); });
+  $('#cm-pop').addEventListener('pointerleave', () => { CM.hover = false; hideCmPopSoon(); });
+  // clicking elsewhere closes an empty composer (one with text stays until Esc or ×)
+  document.addEventListener('click', (e) => { if (CM.composer && !e.target.closest('.cm-compose, #btn-comment')) closeComposer(false); });
   $('#pl-like').onclick = () => toggleLike(S.current);
   $('#np-like').onclick = () => toggleLike(S.current);
   $('#btn-mute').onclick = () => { S.set.muted = !S.set.muted; paintVolume(); saveSettings(); };
@@ -3483,7 +3886,7 @@ function wire() {
   document.addEventListener('contextmenu', (e) => { if (!e.target.closest('input, textarea')) e.preventDefault(); });
   $('#view').addEventListener('scroll', closeMenu, { passive: true });
   document.addEventListener('keydown', onKey);
-  window.addEventListener('beforeunload', saveLast);
+  window.addEventListener('beforeunload', () => { saveLast(); statsAppTick(); saveStats(); });
   setInterval(() => { if (!audio.paused) saveLast(); }, 15000);
 }
 let immersiveFs = false;
@@ -3499,6 +3902,7 @@ function onKey(e) {
   if (e.key === 'Escape') {
     if (!$('#ctxmenu').hidden) return closeMenu();
     if (!$('#modal').hidden) return closeModal();
+    if (CM.composer) return closeComposer(true);
     if (document.body.classList.contains('immersive')) return toggleImmersive();
     if (typing) e.target.blur();
     return;
@@ -3522,6 +3926,7 @@ function onKey(e) {
   else if (k.toLowerCase() === 'l') toggleLike(S.current);
   else if (k.toLowerCase() === 's') setShuffle(!S.set.shuffle);
   else if (k.toLowerCase() === 'r') { if (!e.repeat && S.current) toggleRepost(S.current); }
+  else if (k.toLowerCase() === 'c') { e.preventDefault(); openComposer(); }
   else if (k.toLowerCase() === 'm') $('#btn-mute').click();
   else if (k.toLowerCase() === 'f') toggleImmersive();
   else if (k.toLowerCase() === 'q') $('#btn-np').click();

@@ -59,6 +59,8 @@
   <symbol id="i-plus" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M12 5v14M5 12h14"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
   <symbol id="i-camera" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M3 8.5A2.5 2.5 0 0 1 5.5 6h2l1.6-2h5.8l1.6 2h2A2.5 2.5 0 0 1 21 8.5v9a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/><circle cx="12" cy="13" r="3.6" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
+  <symbol id="i-comment" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H10l-4.5 4v-4h0A1.5 1.5 0 0 1 4 14.5z"/><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M8 8.5h8M8 12h5"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path fill="currentColor" d="M3.4 20.4 21 12 3.4 3.6a.6.6 0 0 0-.84.7L4.8 11h8.2a1 1 0 0 1 0 2H4.8l-2.24 6.7a.6.6 0 0 0 .84.7z"/></symbol>
   <symbol id="i-edit" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4"/></symbol>
   <symbol id="i-palette" viewBox="0 0 24 24"><path fill="currentColor" d="M12 3a9 9 0 0 0 0 18c1.1 0 1.8-.8 1.8-1.7 0-.5-.2-.9-.5-1.2-.3-.3-.5-.7-.5-1.2 0-.9.8-1.7 1.7-1.7H16a5 5 0 0 0 5-5C21 6.4 17 3 12 3zM6.5 12a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm3-4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm5 0a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm3 4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></symbol>
@@ -155,10 +157,11 @@
       <button class="ctl" id="btn-next" title="Next"><svg class="ic"><use href="#i-next"/></svg></button>
       <button class="ctl" id="btn-repeat" title="Repeat (Ctrl+R)"><svg class="ic"><use href="#i-repeat"/></svg><span class="one">1</span></button>
       <button class="ctl" id="btn-repost" title="Repost (R)" disabled><svg class="ic"><use href="#i-repost"/></svg></button>
+      <button class="ctl" id="btn-comment" title="Comment at this moment (C)" disabled><svg class="ic"><use href="#i-comment"/></svg></button>
     </div>
     <div class="pl-progress">
       <span class="t" id="t-cur">0:00</span>
-      <div class="slider seek" id="seek"><div class="track"><div class="buf" id="seek-buf"></div><div class="fill" id="seek-fill"></div></div><div class="knob"></div><div class="tip" id="seek-tip">0:00</div></div>
+      <div class="slider seek" id="seek"><div class="track"><div class="buf" id="seek-buf"></div><div class="fill" id="seek-fill"></div></div><div class="knob"></div><div class="tip" id="seek-tip">0:00</div><div class="cm-layer" id="cm-layer" hidden></div><div class="cm-pop" id="cm-pop" role="status"></div></div>
       <span class="t" id="t-dur">0:00</span>
     </div>
   </div>

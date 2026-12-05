@@ -58,7 +58,8 @@ const BRIDGE_JS: &str = r#"
     x.withCredentials = creds;
     x.setRequestHeader('Authorization', c.a);
     x.setRequestHeader('Accept', 'application/json, text/javascript, */*; q=0.01');
-    if (c.b != null) x.setRequestHeader('Content-Type', 'application/json');
+    // JSON bodies start with { or [; anything else is a form, as soundcloud.com sends comments
+    if (c.b != null) x.setRequestHeader('Content-Type', /^[{\[]/.test(c.b) ? 'application/json' : 'application/x-www-form-urlencoded; charset=UTF-8');
     if (!creds) { var dd = ddCookie(); if (dd) x.setRequestHeader('X-DataDome-ClientId', dd); }
     x.onload = function () { cb(x.status, x.responseText || ''); };
     x.onerror = function () { cb(0, ''); };

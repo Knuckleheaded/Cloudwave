@@ -51,6 +51,9 @@ struct UserRatings {
     /// Duplicate rating playlists whose songs were merged into the real one; ignored from then on.
     #[serde(default)]
     retired: BTreeSet<u64>,
+    /// The smart "4★ and up" playlist missed an update; it's rebuilt on the next rating or sync.
+    #[serde(default)]
+    top_dirty: bool,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -369,12 +372,17 @@ impl State {
 
     /// Calls api-v2 with the user's token. `pq` is a path + optional query (validated by callers).
     fn api_call(&self, method: &str, pq: &str, body: Option<&Value>) -> Result<(u16, Vec<u8>), String> {
+        self.api_send(method, pq, body.map(|b| serde_json::to_vec(b).unwrap_or_default()), "application/json")
+    }
+
+    /// `api_call` with a ready-made body: JSON, or a form (`a=1&b=2`) where SoundCloud's own web
+    /// app sends one. The bridge page picks the matching Content-Type from the first character.
+    fn api_send(&self, method: &str, pq: &str, payload: Option<Vec<u8>>, ctype: &str) -> Result<(u16, Vec<u8>), String> {
         if !path_ok(pq) {
             return Err("bad path".into());
         }
         // stored already normalised as a full header value, e.g. "OAuth 2-…" or "Bearer eyJ…"
         let auth = self.token.read().unwrap().clone().ok_or("not_logged_in")?;
-        let payload = body.map(|b| serde_json::to_vec(b).unwrap_or_default());
         for attempt in 0..2 {
             let cid = self.client_id(attempt == 1)?;
             let mut u = Url::parse(API).unwrap().join(pq).map_err(|_| "bad path")?;
@@ -414,12 +422,8 @@ impl State {
             let res = match method {
                 "GET" => hdrs!(self.agent.get(u.as_str())).call(),
                 "DELETE" => hdrs!(self.agent.delete(u.as_str())).call(),
-                "POST" => hdrs!(self.agent.post(u.as_str()))
-                    .header("Content-Type", "application/json")
-                    .send(data.as_slice()),
-                "PUT" => hdrs!(self.agent.put(u.as_str()))
-                    .header("Content-Type", "application/json")
-                    .send(data.as_slice()),
+                "POST" => hdrs!(self.agent.post(u.as_str())).header("Content-Type", ctype).send(data.as_slice()),
+                "PUT" => hdrs!(self.agent.put(u.as_str())).header("Content-Type", ctype).send(data.as_slice()),
                 _ => return Err("method not allowed".into()),
             };
             let mut r = res.map_err(|e| format!("network error: {e}"))?;
@@ -572,7 +576,8 @@ impl State {
         }
     }
 
-    fn playlist_track_ids(&self, pid: u64) -> Result<Option<Vec<u64>>, String> {
+    /// A playlist as SoundCloud returns it, or None if it doesn't exist (any more).
+    fn playlist_get(&self, pid: u64) -> Result<Option<Value>, String> {
         let (s, b) = self.api_call("GET", &format!("/playlists/{pid}"), None)?;
         if s == 404 {
             return Ok(None);
@@ -580,13 +585,85 @@ impl State {
         if s != 200 {
             return Err(self.api_failure("GET", &format!("/playlists/{pid}"), s, &b));
         }
-        let v: Value = serde_json::from_slice(&b).map_err(|_| "invalid JSON")?;
-        let ids = v
-            .get("tracks")
-            .and_then(|t| t.as_array())
-            .map(|a| a.iter().filter_map(|t| t.get("id").and_then(|i| i.as_u64())).collect())
-            .unwrap_or_default();
-        Ok(Some(ids))
+        serde_json::from_slice(&b).map(Some).map_err(|_| "invalid JSON".into())
+    }
+
+    fn playlist_track_ids(&self, pid: u64) -> Result<Option<Vec<u64>>, String> {
+        Ok(self.playlist_get(pid)?.map(|v| track_ids_of(&v)))
+    }
+
+    /// Keeps the smart "4★ and up" playlist equal to the songs rated 4 or 5. It follows the
+    /// ratings (it's never a source of them): new songs go first, the existing order is kept, and
+    /// its title and sharing stay as the user set them on SoundCloud (it's created private).
+    /// `found` is the account's rating playlists if the caller already read them.
+    fn sync_top(&self, ur: &mut UserRatings, found: Option<&[(u8, u64)]>) -> Result<(), String> {
+        let want: BTreeSet<u64> = ur.ratings.iter().filter(|&(_, &s)| s >= 4).filter_map(|(k, _)| k.parse().ok()).collect();
+        let remembered = ur.playlists.get(TOP_KEY).copied();
+        let mut cur = match remembered {
+            Some(p) => self.playlist_get(p)?.map(|v| (p, v)),
+            None => None,
+        };
+        if cur.is_none() {
+            // the remembered one is gone (or there's none yet): reuse one on the account, so a
+            // hiccup or a reinstall never creates a duplicate
+            let uid = self.my_id().ok_or("not_logged_in")?;
+            let read;
+            let list = match found {
+                Some(f) => f,
+                None => {
+                    read = self.my_rating_playlists(uid)?;
+                    &read[..]
+                }
+            };
+            if let Some(&(_, p)) = list.iter().find(|&&(s, id)| s == TOP && Some(id) != remembered) {
+                cur = self.playlist_get(p)?.map(|v| (p, v));
+            }
+        }
+        match cur {
+            Some((pid, v)) => {
+                let current = track_ids_of(&v);
+                let mut list: Vec<u64> = want.iter().filter(|id| !current.contains(id)).copied().collect();
+                list.extend(current.iter().filter(|id| want.contains(id)).copied());
+                list.truncate(MAX_PL_TRACKS);
+                if list != current {
+                    let sharing = match v.get("sharing").and_then(|s| s.as_str()) {
+                        Some("public") => "public",
+                        _ => "private",
+                    };
+                    let body = json!({ "playlist": { "tracks": list, "sharing": sharing } });
+                    self.api_json("PUT", &format!("/playlists/{pid}"), Some(&body))?;
+                }
+                ur.playlists.insert(TOP_KEY.into(), pid);
+            }
+            None if !want.is_empty() => {
+                let tracks: Vec<u64> = want.into_iter().rev().take(MAX_PL_TRACKS).collect();
+                let body = json!({ "playlist": {
+                    "title": TOP_TITLE,
+                    "sharing": "private",
+                    "tracks": tracks,
+                    "description": "Every song you rated 4 or 5 stars. Kept up to date automatically by Cloudwave.",
+                    "_resource_type": "playlist"
+                }});
+                let v = self.api_json("POST", "/playlists", Some(&body))?;
+                let pid = v.get("id").and_then(|i| i.as_u64()).ok_or("playlist create failed")?;
+                ur.playlists.insert(TOP_KEY.into(), pid);
+            }
+            None => {
+                ur.playlists.remove(TOP_KEY);
+            }
+        }
+        Ok(())
+    }
+
+    /// `sync_top`, remembering a failure so the next rating or sync tries again.
+    fn sync_top_logged(&self, ur: &mut UserRatings, found: Option<&[(u8, u64)]>, warnings: &mut Vec<String>) {
+        match self.sync_top(ur, found) {
+            Ok(()) => ur.top_dirty = false,
+            Err(e) => {
+                ur.top_dirty = true;
+                warnings.push(format!("Couldn't update the 4★ and up playlist: {e}"));
+            }
+        }
     }
 
     fn playlist_set(&self, pid: u64, ids: &[u64]) -> Result<(), String> {
@@ -607,17 +684,18 @@ impl State {
     }
 
     /// The signed-in user's own playlists that carry a rating title, as (stars, playlist id),
-    /// oldest first. Errors if the list can't be read completely, so callers never act on a
-    /// partial view.
+    /// oldest first; the smart "4★ and up" one has stars = `TOP`. Errors if the list can't be
+    /// read completely, so callers never act on a partial view.
     fn my_rating_playlists(&self, uid: u64) -> Result<Vec<(u8, u64)>, String> {
         let mut out = Vec::new();
         let mut next = Some(format!("/users/{uid}/playlists_without_albums?limit=200&linked_partitioning=1"));
+        let kind = |t: &str| if t.trim() == TOP_TITLE { Some(TOP) } else { rating_title_stars(t) };
         for _ in 0..10 {
             let Some(path) = next.take() else { break };
             let v = self.api_json("GET", &path, None)?;
             for p in v.get("collection").and_then(|c| c.as_array()).into_iter().flatten() {
                 let owner = p.get("user_id").and_then(|u| u.as_u64()).or_else(|| p.get("user").and_then(|u| u.get("id")).and_then(|i| i.as_u64()));
-                let (Some(id), Some(stars)) = (p.get("id").and_then(|i| i.as_u64()), p.get("title").and_then(|t| t.as_str()).and_then(rating_title_stars)) else { continue };
+                let (Some(id), Some(stars)) = (p.get("id").and_then(|i| i.as_u64()), p.get("title").and_then(|t| t.as_str()).and_then(kind)) else { continue };
                 if owner == Some(uid) {
                     out.push((stars, id));
                 }
@@ -799,6 +877,8 @@ impl State {
         ur.unsynced = ur.unsynced.intersection(&failed).copied().collect();
         let merged_ok: Vec<u64> = merged.iter().filter(|(s, _)| !failed_stars.contains(s)).map(|&(_, id)| id).collect();
         ur.retired.extend(merged_ok.iter().copied());
+        // 6. the smart "4★ and up" playlist follows the ratings just decided
+        self.sync_top_logged(&mut ur, Some(&found), &mut warnings);
         file.users.insert(uid.to_string(), ur.clone());
         self.save_ratings(&file);
         json!({
@@ -931,6 +1011,10 @@ impl State {
                 }
             }
         }
+        // only a move across the 4-star line changes the smart playlist (or retrying a failure)
+        if (old >= 4) != (stars >= 4) || ur.top_dirty {
+            self.sync_top_logged(&mut ur, None, &mut warnings);
+        }
         file.users.insert(uid.to_string(), ur.clone());
         self.save_ratings(&file);
         json!({ "ok": true, "stars": stars, "warnings": warnings, "ratings": ur.ratings, "playlists": ur.playlists })
@@ -990,6 +1074,11 @@ impl State {
                 }
             },
             ("POST", "/rate") => self.r_rate(req.body()),
+            ("POST", "/ratings/top/sharing") => self.r_top_sharing(req.body()),
+            ("POST", "/comment") => self.r_comment(req.body()),
+            ("POST", "/comment/delete") => self.r_comment_delete(req.body()),
+            ("GET", "/stats") => self.r_stats_get(),
+            ("POST", "/stats") => self.r_stats_put(req.body()),
             ("POST", "/pl/create") => self.r_pl("create", req.body()),
             ("POST", "/pl/add") => self.r_pl("add", req.body()),
             ("POST", "/pl/remove") => self.r_pl("remove", req.body()),
@@ -1339,7 +1428,7 @@ impl State {
             sharing: Option<String>,
             tracks: Option<Vec<u64>>,
         }
-        const MAX_TRACKS: usize = 500;
+        const MAX_TRACKS: usize = MAX_PL_TRACKS;
         if body.len() > 64 * 1024 {
             return err(413, "too large");
         }
@@ -1452,6 +1541,137 @@ impl State {
             return json_resp(401, &v);
         }
         json_resp(200, &v)
+    }
+
+    /// Public or private for the smart "4★ and up" playlist (the only setting the UI may change on
+    /// a managed playlist; its songs always follow the ratings).
+    fn r_top_sharing(&self, body: &[u8]) -> Resp {
+        #[derive(Deserialize)]
+        struct R {
+            sharing: String,
+        }
+        if body.len() > 1024 {
+            return err(413, "too large");
+        }
+        let Ok(r) = serde_json::from_slice::<R>(body) else { return err(400, "bad request") };
+        let sharing = match r.sharing.as_str() {
+            "public" => "public",
+            "private" => "private",
+            _ => return err(400, "bad sharing value"),
+        };
+        let Some(uid) = self.my_id() else { return err(401, "not_logged_in") };
+        let _g = self.rate_lock.lock().unwrap();
+        let file = self.load_ratings();
+        let Some(pid) = file.users.get(&uid.to_string()).and_then(|u| u.playlists.get(TOP_KEY)).copied() else {
+            return err(404, "The 4★ and up playlist is created with your first 4 or 5-star rating");
+        };
+        let v = match self.playlist_get(pid) {
+            Ok(Some(v)) => v,
+            Ok(None) => return err(404, "The 4★ and up playlist isn't on SoundCloud right now; it comes back with the next sync"),
+            Err(e) => return err(502, &e),
+        };
+        let owner = v.get("user_id").and_then(|x| x.as_u64()).or_else(|| v.pointer("/user/id").and_then(|x| x.as_u64()));
+        if owner != Some(uid) {
+            return err(403, "not your playlist");
+        }
+        let body = json!({ "playlist": { "tracks": track_ids_of(&v), "sharing": sharing } });
+        match self.api_json("PUT", &format!("/playlists/{pid}"), Some(&body)) {
+            Ok(_) => json_resp(200, &json!({ "ok": true, "sharing": sharing })),
+            Err(e) => err(502, &e),
+        }
+    }
+
+    /// Posts a timed comment on a song, sent the way soundcloud.com does it (a form with `body`
+    /// and `timestamp` in ms). Text only, 1–1000 characters.
+    fn r_comment(&self, body: &[u8]) -> Resp {
+        #[derive(Deserialize)]
+        struct R {
+            track: u64,
+            body: String,
+            timestamp: u64,
+        }
+        if body.len() > 16 * 1024 {
+            return err(413, "too large");
+        }
+        let Ok(r) = serde_json::from_slice::<R>(body) else { return err(400, "bad request") };
+        if r.track == 0 || r.timestamp > 86_400_000 {
+            return err(400, "bad comment");
+        }
+        let Some(text) = clean_comment(&r.body) else { return err(400, "Comments must be 1–1000 characters") };
+        if self.my_id().is_none() {
+            return err(401, "not_logged_in");
+        }
+        let form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("body", &text)
+            .append_pair("timestamp", &r.timestamp.to_string())
+            .finish();
+        let path = format!("/tracks/{}/comments", r.track);
+        match self.api_send("POST", &path, Some(form.into_bytes()), "application/x-www-form-urlencoded; charset=UTF-8") {
+            Ok((s, b)) if (200..300).contains(&s) => match serde_json::from_slice::<Value>(&b) {
+                Ok(v) if v.get("id").and_then(|i| i.as_u64()).is_some() => json_resp(200, &v),
+                _ => err(502, "SoundCloud didn't return the new comment"),
+            },
+            Ok((s, b)) => err(502, &self.api_failure("POST", &path, s, &b)),
+            Err(e) => err(502, &e),
+        }
+    }
+
+    /// Deletes one of your own comments (the Undo after posting).
+    fn r_comment_delete(&self, body: &[u8]) -> Resp {
+        #[derive(Deserialize)]
+        struct R {
+            id: u64,
+        }
+        if body.len() > 1024 {
+            return err(413, "too large");
+        }
+        let Ok(R { id }) = serde_json::from_slice::<R>(body) else { return err(400, "bad request") };
+        let Some(uid) = self.my_id() else { return err(401, "not_logged_in") };
+        let path = format!("/comments/{id}");
+        let v = match self.api_json("GET", &path, None) {
+            Ok(v) => v,
+            Err(e) => return err(502, &e),
+        };
+        let author = v.get("user_id").and_then(|x| x.as_u64()).or_else(|| v.pointer("/user/id").and_then(|x| x.as_u64()));
+        if author != Some(uid) {
+            return err(403, "You can only delete your own comments");
+        }
+        match self.api_call("DELETE", &path, None) {
+            Ok((s, _)) if (200..300).contains(&s) || s == 404 => json_resp(200, &json!({ "ok": true })),
+            Ok((s, b)) => err(502, &self.api_failure("DELETE", &path, s, &b)),
+            Err(e) => err(502, &e),
+        }
+    }
+
+    // ---- Local listening stats --------------------------------------------------------------
+    // Counted by the UI and kept only on this PC (per account), in a file rather than the
+    // webview's storage so they survive anything that resets it. Never sent anywhere.
+
+    fn stats_path(&self) -> Option<PathBuf> {
+        self.my_id().map(|uid| self.dir.join(format!("stats-{uid}.json")))
+    }
+
+    fn r_stats_get(&self) -> Resp {
+        let Some(path) = self.stats_path() else { return err(401, "not_logged_in") };
+        match std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(|v| v.is_object()) {
+            Some(v) => json_resp(200, &v),
+            None => json_resp(200, &json!({})),
+        }
+    }
+
+    fn r_stats_put(&self, body: &[u8]) -> Resp {
+        if body.len() > 2 << 20 {
+            return err(413, "too large");
+        }
+        let ok = serde_json::from_slice::<Value>(body).map(|v| v.get("v").and_then(|x| x.as_u64()) == Some(1)).unwrap_or(false);
+        if !ok {
+            return err(400, "bad stats");
+        }
+        let Some(path) = self.stats_path() else { return err(401, "not_logged_in") };
+        match write_atomic(&path, body) {
+            Ok(_) => json_resp(200, &json!({ "ok": true })),
+            Err(_) => err(500, "could not save stats"),
+        }
     }
 
     fn r_font_get(&self) -> Resp {
@@ -1598,6 +1818,31 @@ fn decide_ratings(local: &BTreeMap<u64, u8>, on_sc: &BTreeMap<u64, BTreeSet<u8>>
     out
 }
 
+/// The smart playlist of every song rated 4 or 5: its key in `UserRatings::playlists`, its
+/// stand-in star count in `my_rating_playlists`, and its title on SoundCloud.
+const TOP_KEY: &str = "top";
+const TOP: u8 = 0;
+const TOP_TITLE: &str = "★★★★+ Rated 4/5 and up";
+
+/// SoundCloud playlists hold at most 500 tracks.
+const MAX_PL_TRACKS: usize = 500;
+
+fn track_ids_of(v: &Value) -> Vec<u64> {
+    v.get("tracks")
+        .and_then(|t| t.as_array())
+        .map(|a| a.iter().filter_map(|t| t.get("id").and_then(|i| i.as_u64())).collect())
+        .unwrap_or_default()
+}
+
+/// A comment as SoundCloud takes it: control characters (line breaks too) become spaces, runs of
+/// spaces collapse, and it must be 1–1000 characters.
+fn clean_comment(s: &str) -> Option<String> {
+    let t = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>();
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!t.is_empty() && t.chars().count() <= MAX_COMMENT).then_some(t)
+}
+const MAX_COMMENT: usize = 1000;
+
 /// "★★★★☆ Rated 4/5" for 4 stars.
 fn rating_title(stars: u8) -> String {
     let s = stars.clamp(1, 5) as usize;
@@ -1728,8 +1973,19 @@ mod tests {
         for s in 1..=5 {
             assert_eq!(rating_title_stars(&rating_title(s)), Some(s));
         }
-        for bad in ["★★★★★ Rated 4/5", "My ★★★★★ Rated 5/5", "Rated 5/5", "★★★★★ rated 5/5", "☆☆☆☆☆ Rated 0/5", ""] {
+        for bad in ["★★★★★ Rated 4/5", "My ★★★★★ Rated 5/5", "Rated 5/5", "★★★★★ rated 5/5", "☆☆☆☆☆ Rated 0/5", "", TOP_TITLE] {
             assert_eq!(rating_title_stars(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn comments_are_cleaned() {
+        assert_eq!(clean_comment("  fire \n\n drop\t!! ").as_deref(), Some("fire drop !!"));
+        assert_eq!(clean_comment("<b>hi</b>").as_deref(), Some("<b>hi</b>")); // shown as text, never HTML
+        assert_eq!(clean_comment("a\u{0}b\u{7f}c").as_deref(), Some("a b c"));
+        assert_eq!(clean_comment(&"é".repeat(1000)).map(|s| s.chars().count()), Some(1000));
+        for bad in ["", "   ", "\n\t", &"x".repeat(1001)] {
+            assert_eq!(clean_comment(bad), None, "{bad:?}");
         }
     }
 
