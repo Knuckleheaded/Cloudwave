@@ -267,7 +267,8 @@ function sanitizeTheme(t) {
   out.dim = Math.round(num(t.dim, 0, 90, 40));
   out.blur = Math.round(num(t.blur, 0, 40, 0));
   out.pan = Math.round(num(t.pan, 0, 100, 50)); // panel opacity (%) while a picture is shown
-  out.fit = t.fit === 'original' ? 'original' : 'fill'; // picture: fill the window, or 1:1 pixels
+  // picture: fill the window (crop), stretch to its shape, or 1:1 pixels
+  out.fit = t.fit === 'original' || t.fit === 'stretch' ? t.fit : 'fill';
   const a = t.a && typeof t.a === 'object' ? t.a : {};
   out.a = {};
   for (const k in THEME_ALPHA) out.a[k] = typeof a[k] === 'number' ? Math.round(num(a[k], THEME_ALPHA[k], 100, 100)) : 100;
@@ -474,6 +475,7 @@ function setBgImage(url, t) {
   const original = !!url && t.fit === 'original';
   document.body.classList.toggle('has-bgimg', !!url);
   document.body.classList.toggle('bgimg-original', original);
+  document.body.classList.toggle('bgimg-stretch', !!url && t.fit === 'stretch');
   if (url) {
     const st = document.documentElement.style;
     st.setProperty('--bgimg-dim', String(t.dim / 100));
@@ -3408,7 +3410,7 @@ function customThemeNodes(body) {
 // How the in-use theme's picture is sized. Shown only while a custom theme with a picture is in
 // use (paintFitRows keeps it in step when the theme changes).
 function bgFitRow() {
-  const opts = [['fill', 'Stretch to fill'], ['original', 'Original resolution']];
+  const opts = [['fill', 'Fill'], ['stretch', 'Stretch'], ['original', 'Original size']];
   const seg = h('div', { class: 'seg' }, ...opts.map(([v, label]) => h('button', { text: label, dataset: { fit: v }, onclick: () => {
     const t = activePicTheme();
     if (!t || t.fit === v) return;
@@ -3417,7 +3419,7 @@ function bgFitRow() {
     applyAppearance();
   } })));
   const row = h('div', { class: 'row bgfit-row' },
-    h('div', { class: 'lbl' }, h('b', { text: 'Background picture' }), h('span', { text: 'Stretch to fill scales your theme’s picture to cover the whole window (the edges may be cropped). Original resolution shows it pixel for pixel, centred, never scaled.' })),
+    h('div', { class: 'lbl' }, h('b', { text: 'Background picture' }), h('span', { text: 'Fill covers the whole window and keeps the picture’s shape, so its edges may be cut off. Stretch shows the whole picture, stretched to the window’s shape, like Windows’ Stretch. Original size shows it pixel for pixel, centred, never scaled.' })),
     seg);
   const t = activePicTheme();
   row.hidden = !t;

@@ -114,6 +114,7 @@ body.gated #ambient, body.gated #layout, body.gated #player { visibility: hidden
 body.has-bgimg #ambient .bgimg { display: block; }
 #ambient .bgimg i { position: absolute; inset: 0; background: center / cover no-repeat; filter: blur(var(--bgimg-blur, 0px)); transform: scale(var(--bgimg-scale, 1)); }
 body.bgimg-original #ambient .bgimg i { background-size: var(--bgimg-w, auto) var(--bgimg-h, auto); }
+body.bgimg-stretch #ambient .bgimg i { background-size: 100% 100%; }
 #ambient .bgimg::after { content: ''; position: absolute; inset: 0; background: var(--bg); opacity: var(--bgimg-dim, .4); }
 body.has-bgimg #ambient .grain { display: none; }
 /* with a picture, panels turn see-through (per-theme slider) and use a light glass blur so it shows */

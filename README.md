@@ -67,7 +67,8 @@
 - **14 built-in themes** (below)
 - **Custom themes**: pick 6 colours (with opacity), name it, share it as a code
 - **Background pictures**: put your own image behind the app, with dim and blur sliders; share it as a theme file
-- **Stretch to fill or original resolution**: show the picture covering the window, or pixel for pixel, never scaled
+- **Fill, Stretch or Original size**: cover the window keeping the picture's shape, stretch the whole picture to the
+  window, or show it pixel for pixel, never scaled
 - **Custom fonts**: any installed font or your own font file
 - **Transparency** slider for the theme's panels
 - Toggle glass panels, spinning discs, visualizer and background motion
