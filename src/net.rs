@@ -27,6 +27,8 @@ const APP_ORIGIN: &str = "https://app.localhost";
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_CSS: &str = include_str!("../ui/app.css");
 const APP_JS: &str = include_str!("../ui/app.js");
+const TRAY_HTML: &str = include_str!("../ui/tray.html");
+const TRAY_JS: &str = include_str!("../ui/tray.js");
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
 img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; \
@@ -1027,7 +1029,8 @@ impl State {
         let path = req.uri().path().to_string();
 
         // Only our own page may issue state-changing requests (the protocol is only registered on
-        // the main webview, so a missing Origin can only come from it).
+        // our own webviews, so a missing Origin can only come from them; the tray mini player's
+        // webview is further limited to GETs of its page and pictures in main.rs).
         if method != "GET" {
             if let Some(origin) = req.headers().get("origin").and_then(|v| v.to_str().ok()) {
                 if origin != APP_ORIGIN {
@@ -1047,6 +1050,15 @@ impl State {
                 .unwrap(),
             ("GET", "/app.css") => resp(200, "text/css; charset=utf-8", APP_CSS.as_bytes()),
             ("GET", "/app.js") => resp(200, "text/javascript; charset=utf-8", APP_JS.as_bytes()),
+            ("GET", "/tray.html") => Response::builder()
+                .status(200)
+                .header("Content-Type", "text/html; charset=utf-8")
+                .header("Content-Security-Policy", CSP)
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Cache-Control", "no-store")
+                .body(Cow::Borrowed(TRAY_HTML.as_bytes()))
+                .unwrap(),
+            ("GET", "/tray.js") => resp(200, "text/javascript; charset=utf-8", TRAY_JS.as_bytes()),
             ("GET", "/session") => self.r_session(),
             ("POST", "/api") => self.r_api(req.body()),
             ("POST", "/resolve") => self.r_resolve(req.body()),

@@ -34,6 +34,8 @@
 - **Timed comments** under the progress bar that pop up as the song reaches them (or only when you hover them); press **C** to comment at the current moment
 - **Your stats** in Settings → Account: hours in Cloudwave, listening time, most played songs and artists (kept on your PC)
 - **Discord status**: "Listening to Cloudwave" with song, cover and a Listen button
+- **Keeps playing in the tray** when you close the window (optional); right-click the icon for a mini player with
+  progress bar, play/pause, previous/next and Exit
 
 </td>
 <td width="50%" valign="top">

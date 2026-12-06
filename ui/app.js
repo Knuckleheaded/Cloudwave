@@ -398,7 +398,8 @@ function parseThemeFile(txt) {
 }
 const FONTS = ['Segoe UI Variable Text', 'Segoe UI', 'Bahnschrift', 'Cascadia Code', 'Consolas', 'Georgia', 'Trebuchet MS', 'Verdana', 'Candara', 'Corbel', 'Franklin Gothic Medium', 'Arial Black', 'Ink Free', 'Segoe Print', 'Comic Sans MS'];
 
-const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true, starBlink: true, see: 0, comments: true, cmLive: true, autoplay: true };
+const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true, starBlink: true, see: 0, comments: true, cmLive: true, autoplay: true, tray: true };
+let trayT = 0; // pending tray-state send (see the Tray section)
 const saved = store.get('cw.settings', {}) || {};
 const S = {
   me: null, liked: new Set(), ratings: {}, ratedPl: {}, retiredPl: [], playlists: [], savedPl: new Set(), following: null,
@@ -445,6 +446,7 @@ async function applyAppearance() {
   }
   root.style.setProperty('--font', `"${fam || 'Segoe UI'}", "Segoe UI", system-ui, sans-serif`);
   readThemeColors();
+  trayState(); // the mini player follows the theme's colours
 }
 // Live preview while editing a theme; null = show the saved choice. previewImgUrl is an object URL
 // for a picture chosen in the editor but not saved yet.
@@ -1580,6 +1582,29 @@ const discordUpdate = debounce(() => {
 }, 700);
 for (const ev of ['playing', 'pause', 'seeked']) audio.addEventListener(ev, discordUpdate);
 
+// ---- Tray ---------------------------------------------------------------------------------------
+// With "Keep playing in the tray" on, closing the window hides it next to the clock. The tray
+// icon's mini player shows what this sends: sent on changes only, it counts the seconds itself.
+const trayOn = () => S.set.tray !== false;
+function sendTray() { sendIpc('tray:' + (trayOn() ? '1' : '0')); trayState(); }
+function trayState() { clearTimeout(trayT); trayT = setTimeout(sendTrayState, 120); }
+function sendTrayState() {
+  if (!trayOn()) return;
+  const t = S.current, cs = getComputedStyle(document.documentElement), v = (n) => cs.getPropertyValue(n).trim();
+  sendIpc('tray-state:' + JSON.stringify({
+    title: t ? String(t.title || '').slice(0, 200) : '',
+    artist: t ? tArtist(t).slice(0, 200) : '',
+    art: tArt(t),
+    playing: !!(t && !audio.paused),
+    run: !!(t && !audio.paused && audio.readyState >= 3),
+    pos: P.resume ? P.resume.pos : audio.currentTime || 0,
+    dur: t ? curDur() : 0,
+    at: Date.now(),
+    c: { bg: v('--bg'), surface: v('--solid'), fg: v('--fg'), dim: v('--fg-dim'), accent: v('--accent'), accent2: v('--accent-2') },
+  }));
+}
+for (const ev of ['play', 'pause', 'playing', 'waiting', 'seeked', 'durationchange', 'emptied']) audio.addEventListener(ev, trayState);
+
 audio.addEventListener('error', () => {
   if (!audio.getAttribute('src') || !S.current) return;
   const err = audio.error;
@@ -1609,6 +1634,7 @@ function updateNowPlaying() {
   mediaMeta();
   saveLast();
   discordUpdate();
+  trayState();
 }
 function setMarquee(el, text) {
   el.classList.remove('scroll');
@@ -3364,6 +3390,8 @@ function appearanceTab(body) {
     h('h4', { text: 'Performance' }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Visualizer frame rate' }), h('span', { text: '30 fps uses about half the CPU of 60 fps and looks nearly identical.' })), fpsSel),
     toggleRow('Eco mode in background', 'Pause the visualizer, spinning discs and animations while Cloudwave isn’t the focused window. Music keeps playing.', 'ecoBg', wakeViz),
+    h('h4', { text: 'Window' }),
+    toggleRow('Keep playing in the tray when closed', 'Closing the window hides Cloudwave next to the clock and the music keeps playing. Click the icon to bring it back, or right-click it for a mini player with Exit.', 'tray', sendTray),
   );
 }
 function rerenderAppearance(body) {
@@ -3933,7 +3961,26 @@ window.cw = {
     if (open) toast('SoundCloud wants a quick security check — complete it in the window that just opened.');
   },
   onUpdateRestartFailed: () => { if (UPD.onRestartFail) UPD.onRestartFail(); },
+  // mini player buttons (the app shell passes on only these fixed commands)
+  onTray: (c) => {
+    if (typeof c !== 'string') return;
+    if (c === 'play') togglePlay();
+    else if (c === 'next') next(false);
+    else if (c === 'prev') prev();
+    else if (c === 'state') trayState();
+    else if (c === 'exit') quitApp();
+    else if (c.startsWith('seek:')) { const r = Number(c.slice(5)); if (r >= 0 && r <= 1) seekTo(r * curDur()); }
+  },
+  // the window went to the tray: the first time ever, Windows shows where it went
+  onTrayHidden: () => {
+    if (!S.set.trayTipSeen) { S.set.trayTipSeen = true; saveSettings(); sendIpc('tray-tip'); }
+  },
 };
+async function quitApp() {
+  saveLast(); statsAppTick();
+  await Promise.race([saveStats(), new Promise((r) => setTimeout(r, 1500))]);
+  sendIpc('quit');
+}
 function setFocused(f) {
   if (f === focused && document.body.classList.contains('focused') === f) return;
   focused = f;
@@ -3977,8 +4024,14 @@ function wire() {
   $$('.rz').forEach((r) => r.addEventListener('mousedown', (e) => { if (e.button === 0) { e.preventDefault(); sendIpc('resize:' + r.dataset.dir); } }));
   $('#win-min').onclick = () => sendIpc('min');
   $('#win-max').onclick = () => sendIpc('max');
-  // stats are saved first (briefly: closing never waits more than 1.5 s for it)
-  $('#win-close').onclick = async () => { saveLast(); statsAppTick(); await Promise.race([saveStats(), new Promise((r) => setTimeout(r, 1500))]); sendIpc('close'); };
+  // stats are saved first (briefly: closing never waits more than 1.5 s for it); with the tray on
+  // the window just hides, so there's nothing to wait for
+  $('#win-close').onclick = async () => {
+    saveLast(); statsAppTick();
+    if (trayOn()) { saveStats(); sendIpc('close'); return; }
+    await Promise.race([saveStats(), new Promise((r) => setTimeout(r, 1500))]);
+    sendIpc('close');
+  };
 
   // nav
   $('#nav-back').onclick = () => { if (S.hpos > 0) { S.hpos--; go(S.history[S.hpos], false, false); } };
@@ -4111,6 +4164,7 @@ async function boot() {
   renderNpInfo();
   renderQueuePanel();
   renderRatedSidebar();
+  sendTray();
   // The native window reports focus via cw.onFocus; these are a fallback inside the webview.
   setFocused(document.hasFocus());
   window.addEventListener('focus', () => setFocused(true));

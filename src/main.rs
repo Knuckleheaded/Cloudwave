@@ -3,19 +3,21 @@
 mod discord;
 mod dpapi;
 mod net;
+mod tray;
 mod update;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tao::dpi::LogicalSize;
+use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
+use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Fullscreen, Icon, ResizeDirection, Window, WindowBuilder};
 use url::Url;
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
 const APP_URL: &str = "https://app.localhost/";
+const TRAY_URL: &str = "https://app.localhost/tray.html";
 
 pub enum UserEvent {
     Ipc(String),
@@ -24,6 +26,8 @@ pub enum UserEvent {
     BridgeCall(BridgeCall),
     BridgeIpc(String),
     Discord(String),
+    Tray(tray::TrayEvent),
+    TrayIpc(String),
 }
 
 type BridgeReply = std::sync::mpsc::Sender<Result<(u16, Vec<u8>), String>>;
@@ -459,6 +463,168 @@ fn close_bridge(bridge: &mut Option<Bridge>, why: &str) {
     }
 }
 
+/// The mini player that opens from the tray icon: a small borderless window showing ui/tray.html.
+/// Created on the first right-click, closed again after a while unused.
+struct TrayPopup {
+    window: Window,
+    webview: WebView,
+    shown: bool,
+    shown_at: Instant,
+    hidden_at: Instant,
+}
+
+impl TrayPopup {
+    fn show(&mut self) {
+        let _ = self.webview.set_visible(true);
+        self.window.set_visible(true);
+        self.window.set_focus();
+        self.shown = true;
+        self.shown_at = Instant::now();
+        tray::watch_popup(Some(self.window.hwnd()));
+    }
+
+    fn hide(&mut self) {
+        if self.shown {
+            tray::watch_popup(None);
+            self.window.set_visible(false);
+            let _ = self.webview.set_visible(false); // its page stops ticking while hidden
+            self.shown = false;
+            self.hidden_at = Instant::now();
+        }
+    }
+}
+
+impl Drop for TrayPopup {
+    fn drop(&mut self) {
+        if self.shown {
+            tray::watch_popup(None);
+        }
+    }
+}
+
+/// Mini player size in logical pixels (scaled for the monitor it opens on).
+const POP_W: f64 = 340.0;
+const POP_H: f64 = 150.0;
+const POP_IDLE: Duration = Duration::from_secs(90);
+/// How long "Exit" waits for the page to save the last song and stats before quitting anyway.
+const EXIT_GRACE: Duration = Duration::from_millis(2500);
+
+fn open_tray_popup(
+    target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+    ctx: &mut WebContext,
+    state: &Arc<net::State>,
+    proxy: &EventLoopProxy<UserEvent>,
+) -> Option<TrayPopup> {
+    let window = WindowBuilder::new()
+        .with_title("Cloudwave")
+        .with_decorations(false)
+        .with_undecorated_shadow(true)
+        .with_resizable(false)
+        .with_always_on_top(true)
+        .with_skip_taskbar(true)
+        .with_visible(false)
+        .with_inner_size(LogicalSize::new(POP_W, POP_H))
+        .build(target)
+        .ok()?;
+    round_corners(&window);
+    let st = state.clone();
+    let p = proxy.clone();
+    let webview = WebViewBuilder::new_with_web_context(ctx)
+        .with_url(TRAY_URL)
+        .with_https_scheme(true)
+        .with_background_color((16, 16, 24, 255))
+        // same engine options as the main window: both share one browser process
+        .with_autoplay(true)
+        .with_devtools(false)
+        .with_browser_accelerator_keys(false)
+        .with_default_context_menus(false)
+        // the mini player only gets its own page and cover pictures from the backend
+        .with_asynchronous_custom_protocol("app".into(), move |_id, req, responder| {
+            let allowed = req.method().as_str() == "GET" && matches!(req.uri().path(), "/tray.html" | "/tray.js" | "/img");
+            if !allowed {
+                let mut r = wry::http::Response::new(Vec::new());
+                *r.status_mut() = wry::http::StatusCode::NOT_FOUND;
+                responder.respond(r);
+                return;
+            }
+            let st = st.clone();
+            std::thread::spawn(move || responder.respond(st.handle(req)));
+        })
+        .with_ipc_handler(move |req| {
+            if req.uri().to_string().starts_with(TRAY_URL) {
+                let _ = p.send_event(UserEvent::TrayIpc(req.into_body()));
+            }
+        })
+        .with_navigation_handler(|u| u == TRAY_URL)
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .build(&window)
+        .ok()?;
+    Some(TrayPopup { window, webview, shown: false, shown_at: Instant::now(), hidden_at: Instant::now() })
+}
+
+/// Rounded corners on Windows 11 (ignored by Windows 10).
+fn round_corners(w: &Window) {
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+    let pref = DWMWCP_ROUND;
+    // SAFETY: a live window handle and a 4-byte value, as this attribute expects.
+    unsafe {
+        DwmSetWindowAttribute(w.hwnd() as _, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &pref as *const i32 as *const _, 4);
+    }
+}
+
+/// Puts the mini player just above (or beside) the tray icon at screen point x, y, inside the
+/// monitor's work area so the taskbar never covers it, wherever the taskbar is.
+fn place_popup(w: &Window, x: i32, y: i32) {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    // SAFETY: the out-parameters are valid, correctly sized locals.
+    let (work, dpi) = unsafe {
+        let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let work = (GetMonitorInfoW(mon, &mut mi) != 0).then_some(mi.rcWork);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) != 0 {
+            dx = 96;
+        }
+        (work, dx)
+    };
+    let s = dpi.clamp(96, 96 * 5) as f64 / 96.0;
+    let (pw, ph) = ((POP_W * s).round() as i32, (POP_H * s).round() as i32);
+    let gap = (10.0 * s).round() as i32;
+    let (mut px, mut py) = (x - pw / 2, y - ph - gap);
+    if let Some(r) = work {
+        px = px.clamp(r.left + gap, (r.right - pw - gap).max(r.left + gap));
+        py = py.clamp(r.top + gap, (r.bottom - ph - gap).max(r.top + gap));
+    }
+    // moving to another monitor can rescale the window, so size it after the move and settle again
+    w.set_outer_position(PhysicalPosition::new(px, py));
+    w.set_inner_size(PhysicalSize::new(pw as u32, ph as u32));
+    w.set_outer_position(PhysicalPosition::new(px, py));
+}
+
+/// Shows the main window again (from the tray, or when Cloudwave is started a second time).
+fn show_main(window: &Window, webview: &WebView) {
+    window.set_visible(true);
+    if window.is_minimized() {
+        window.set_minimized(false);
+    }
+    let _ = webview.set_visible(true);
+    window.set_focus();
+}
+
+/// Short hover text for the tray icon from the page's now-playing state.
+fn tray_tip(v: &serde_json::Value) -> String {
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let (title, artist) = (s("title"), s("artist"));
+    match (title.is_empty(), artist.is_empty()) {
+        (true, _) => "Cloudwave".into(),
+        (false, true) => format!("{title} – Cloudwave"),
+        (false, false) => format!("{title} · {artist}"),
+    }
+}
+
 /// True if another Cloudwave (1.4.2 or later) is running right now. The named mutex lives as long
 /// as this process does.
 fn another_instance_running() -> bool {
@@ -499,9 +665,14 @@ fn main() {
     }
     let data_dir = net::data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
-    // A second Cloudwave window shares the running engine, which is fine. Otherwise make sure no
-    // closing engine still holds the profiles before ours opens them.
-    if !another_instance_running() {
+    // Already running (perhaps hidden in the tray): bring that one forward instead of opening a
+    // second window. An older version that can't be woken gets a second window sharing its engine,
+    // as before. Otherwise make sure no closing engine still holds the profiles before ours opens them.
+    if another_instance_running() {
+        if tray::wake_running() {
+            return;
+        }
+    } else {
         wait_for_profile(&data_dir.join("webview"));
         wait_for_profile(&data_dir.join("webview-login"));
     }
@@ -596,16 +767,39 @@ fn main() {
     let mut next_poll = Instant::now();
     let mut was_max = false;
     let mut was_min = false;
+    // Tray: the icon is on while the page's "Keep running in the tray" setting is (it says so at
+    // start-up); closing the window then only hides it.
+    let mut tray = tray::Tray::new(proxy.clone());
+    let mut popup: Option<TrayPopup> = None;
+    let mut np_state = String::from("{}"); // last now-playing state from the page, for the mini player
+    let mut exit_at: Option<Instant> = None;
 
     event_loop.run(move |event, target, control_flow| {
-        let _keep = &main_ctx;
         let mut candidate: Option<String> = None;
+        let tray_on = tray.as_ref().map(|t| t.enabled()).unwrap_or(false);
+        // Close button / Alt+F4: hide to the tray when it's on, otherwise quit.
+        let close_main = |control_flow: &mut ControlFlow| {
+            if tray_on {
+                window.set_visible(false);
+                let _ = webview.set_visible(false); // stop rendering; audio keeps playing
+                let _ = webview.evaluate_script("window.cw&&window.cw.onTrayHidden&&window.cw.onTrayHidden()");
+            } else {
+                *control_flow = ControlFlow::Exit;
+            }
+        };
 
         match event {
             Event::WindowEvent { window_id, event, .. } => {
-                if window_id == window.id() {
+                if popup.as_ref().map(|p| p.window.id() == window_id).unwrap_or(false) {
+                    // Alt+F4 on the mini player; clicking elsewhere arrives as TrayEvent::Away
+                    if let WindowEvent::CloseRequested = event {
+                        if let Some(p) = popup.as_mut() {
+                            p.hide();
+                        }
+                    }
+                } else if window_id == window.id() {
                     match event {
-                        WindowEvent::CloseRequested => *control_flow = ControlFlow::Exit,
+                        WindowEvent::CloseRequested => close_main(control_flow),
                         WindowEvent::Resized(_) => {
                             // Minimized: hide the WebView so Chromium stops rendering entirely
                             // (audio keeps playing). This is what Microsoft recommends for WebView2.
@@ -727,7 +921,38 @@ fn main() {
             Event::UserEvent(UserEvent::Ipc(msg)) => match msg.as_str() {
                 "min" => window.set_minimized(true),
                 "max" => window.set_maximized(!window.is_maximized()),
-                "close" => *control_flow = ControlFlow::Exit,
+                "close" => close_main(control_flow),
+                // the page has saved everything after "Exit" in the tray (or the tray is off)
+                "quit" => *control_flow = ControlFlow::Exit,
+                "tray:1" | "tray:0" => {
+                    if let Some(t) = tray.as_mut() {
+                        t.set_enabled(msg == "tray:1");
+                    }
+                    if msg == "tray:0" {
+                        popup = None;
+                    }
+                }
+                // first time the window went to the tray: say where it is
+                "tray-tip" => {
+                    if let Some(t) = &tray {
+                        t.notify("Cloudwave is still playing", "It's here by the clock. Right-click the icon for controls, or choose Exit to quit.");
+                    }
+                }
+                m if m.starts_with("tray-state:") => {
+                    // re-serialised from the parsed value, so only plain JSON data reaches the mini player
+                    let raw = &m[11..];
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+                        if v.is_object() && raw.len() <= 8192 {
+                            if let Some(t) = tray.as_mut() {
+                                t.set_tip(&tray_tip(&v));
+                            }
+                            np_state = v.to_string();
+                            if let Some(p) = &popup {
+                                let _ = p.webview.evaluate_script(&format!("window.tray&&window.tray.set({np_state})"));
+                            }
+                        }
+                    }
+                }
                 // only after a new version was installed: start it and close this one
                 "update-restart" if state.update.installed() => {
                     let started = state.update.exe().map(|exe| {
@@ -792,6 +1017,82 @@ fn main() {
                 }
                 _ => {}
             },
+            Event::UserEvent(UserEvent::Tray(e)) => match e {
+                tray::TrayEvent::Open => {
+                    if let Some(p) = popup.as_mut() {
+                        p.hide();
+                    }
+                    show_main(&window, &webview);
+                }
+                // something else came to the front. Right after opening, that can still be the
+                // taskbar you just clicked, so give the mini player a moment first.
+                tray::TrayEvent::Away => {
+                    if let Some(p) = popup.as_mut().filter(|p| p.shown && p.shown_at.elapsed() > Duration::from_millis(400)) {
+                        p.hide();
+                    }
+                }
+                tray::TrayEvent::Recreate => {
+                    if let Some(t) = tray.as_mut() {
+                        t.recreate();
+                    }
+                }
+                tray::TrayEvent::Menu(x, y) if tray_on => {
+                    if popup.is_none() {
+                        popup = open_tray_popup(target, &mut main_ctx, &state, &proxy);
+                    }
+                    if let Some(p) = popup.as_mut() {
+                        place_popup(&p.window, x, y);
+                        let _ = p.webview.evaluate_script(&format!("window.tray&&window.tray.set({np_state})"));
+                        p.show();
+                        // and ask the page for a fresh position
+                        let _ = webview.evaluate_script("window.cw&&window.cw.onTray&&window.cw.onTray(\"state\")");
+                    }
+                }
+                tray::TrayEvent::Menu(..) => {}
+            },
+            Event::UserEvent(UserEvent::TrayIpc(msg)) => {
+                // Mini player buttons. Only these fixed commands are passed on to the page.
+                let cmd = match msg.as_str() {
+                    "ready" => {
+                        if let Some(p) = &popup {
+                            let _ = p.webview.evaluate_script(&format!("window.tray&&window.tray.set({np_state})"));
+                        }
+                        None
+                    }
+                    "play" | "next" | "prev" => Some(msg.clone()),
+                    "open" | "hide" => {
+                                if let Some(p) = popup.as_mut() {
+                            p.hide();
+                        }
+                        if msg == "open" {
+                            show_main(&window, &webview);
+                        }
+                        None
+                    }
+                    "exit" => {
+                        // let the page save the last song and stats first, but never wait long
+                        exit_at = Some(Instant::now() + EXIT_GRACE);
+                        if let Some(t) = tray.as_mut() {
+                            t.set_enabled(false);
+                        }
+                        popup = None;
+                        Some("exit".into())
+                    }
+                    m => m
+                        .strip_prefix("seek:")
+                        .and_then(|r| r.parse::<f64>().ok())
+                        .filter(|r| r.is_finite())
+                        .map(|r| format!("seek:{:.5}", r.clamp(0.0, 1.0))),
+                };
+                if let Some(c) = cmd.and_then(|c| serde_json::to_string(&c).ok()) {
+                    let _ = webview.evaluate_script(&format!("window.cw&&window.cw.onTray&&window.cw.onTray({c})"));
+                }
+            }
+            Event::LoopDestroyed => {
+                // take the icon away now rather than leaving a dead one by the clock
+                popup = None;
+                tray = None;
+            }
             Event::UserEvent(UserEvent::LoginIpc(msg)) => {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg) {
                     let val = v.get("v").and_then(|x| x.as_str()).unwrap_or("");
@@ -864,11 +1165,21 @@ fn main() {
                 bridge_deadline = Some(b.last_used + if b.ready { BRIDGE_IDLE } else { BRIDGE_CONNECT });
             }
         }
-        if let Some(d) = bridge_deadline {
+        // Tray: close the mini player after a while unused; quit if the page didn't confirm "Exit"
+        // in time.
+        let now = Instant::now();
+        if popup.as_ref().map(|p| !p.shown && now >= p.hidden_at + POP_IDLE).unwrap_or(false) {
+            popup = None;
+        }
+        if exit_at.map(|t| now >= t).unwrap_or(false) {
+            *control_flow = ControlFlow::Exit;
+        }
+        let popup_deadline = popup.as_ref().filter(|p| !p.shown).map(|p| p.hidden_at + POP_IDLE);
+        for d in [bridge_deadline, popup_deadline, exit_at].into_iter().flatten() {
             match *control_flow {
                 ControlFlow::Exit => {}
                 ControlFlow::WaitUntil(t) if t <= d => {}
-                _ => *control_flow = ControlFlow::WaitUntil(d.max(Instant::now() + Duration::from_millis(250))),
+                _ => *control_flow = ControlFlow::WaitUntil(d.max(now + Duration::from_millis(250))),
             }
         }
 
