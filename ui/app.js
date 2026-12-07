@@ -760,7 +760,10 @@ async function toggleLike(t) {
   const on = S.liked.has(t.id);
   if (on) S.liked.delete(t.id); else S.liked.add(t.id);
   paintLikes();
-  $$('.likebtn').forEach((b) => { b.classList.remove('pop'); void b.offsetWidth; b.classList.add('pop'); });
+  $$('.likebtn').forEach((b) => {
+    b.classList.remove('like-pop'); void b.offsetWidth; b.classList.add('like-pop');
+    b.addEventListener('animationend', () => b.classList.remove('like-pop'), { once: true });
+  });
   try {
     await api(`/users/${S.me.id}/track_likes/${t.id}`, on ? 'DELETE' : 'PUT');
     toast(on ? 'Removed from Liked Songs' : 'Added to Liked Songs');

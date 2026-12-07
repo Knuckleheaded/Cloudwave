@@ -472,8 +472,9 @@ body.art-cover .grooves, body.art-cover .spindle { display: none; }
 .likebtn.big .ic { width: 28px; height: 28px; }
 .likebtn:hover { color: var(--fg); transform: scale(1.08); }
 .likebtn.on { color: var(--ok); }
-.likebtn.pop { animation: pop .35s ease; }
-@keyframes pop { 40% { transform: scale(1.35); } }
+/* "like-pop", not "pop": .pop is the dialog box class and would turn the button into a 460px panel */
+.likebtn.like-pop { animation: like-pop .35s ease; }
+@keyframes like-pop { 40% { transform: scale(1.35); } }
 .wanted { padding: 5px 8px; border-radius: 8px; background: color-mix(in srgb, var(--bg) 55%, transparent); border: 1px solid var(--border); flex: none; }
 /* padding-bottom lifts the bar a little so the comment avatars under it don't touch the window edge */
 .pl-center { display: flex; flex-direction: column; align-items: center; gap: 6px; padding-bottom: 8px; }
