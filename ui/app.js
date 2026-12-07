@@ -398,8 +398,12 @@ function parseThemeFile(txt) {
 }
 const FONTS = ['Segoe UI Variable Text', 'Segoe UI', 'Bahnschrift', 'Cascadia Code', 'Consolas', 'Georgia', 'Trebuchet MS', 'Verdana', 'Candara', 'Corbel', 'Franklin Gothic Medium', 'Arial Black', 'Ink Free', 'Segoe Print', 'Comic Sans MS'];
 
-const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true, starBlink: true, see: 0, comments: true, cmLive: true, autoplay: true, tray: true, art: 'disc' };
+const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true, starBlink: true, see: 0, comments: true, cmLive: true, autoplay: true, tray: true, art: 'disc', sbw: 300, sbRail: false };
 let trayT = 0; // pending tray-state send (see the Tray section)
+// Responsive layout (see fitLayout): sizes in the UI's own pixels, i.e. after the UI scale
+const LAY = { sbMin: 240, sbMax: 420, sbDef: 300, rail: 72, npMin: 280, npMax: 360, mainMin: 520 };
+let sbPeek = false; // the library was opened by hand although the window is too narrow for it
+let sbAuto = false; // the library is a rail only because the window is too narrow
 const saved = store.get('cw.settings', {}) || {};
 const S = {
   me: null, liked: new Set(), ratings: {}, ratedPl: {}, retiredPl: [], playlists: [], savedPl: new Set(), following: null,
@@ -438,6 +442,7 @@ async function applyAppearance() {
   b.classList.toggle('np-hidden', !S.set.npOpen);
   b.classList.toggle('eco-bg', !!S.set.ecoBg);
   b.style.zoom = String(num(S.set.scale, 0.75, 1.5, 1));
+  fitLayout();
   let fam = String(S.set.font || '').replace(/[^\w \-]/g, '').slice(0, 60);
   if (S.set.font === '__custom__') {
     if (!customFontLoaded) {
@@ -448,6 +453,77 @@ async function applyAppearance() {
   root.style.setProperty('--font', `"${fam || 'Segoe UI'}", "Segoe UI", system-ui, sans-serif`);
   readThemeColors();
   trayState(); // the mini player follows the theme's colours
+}
+
+// ---- Responsive layout -----------------------------------------------------------------------
+// Like Spotify: when the window (or a bigger UI scale) leaves the middle too little room, the
+// now-playing panel narrows first, then the library, and then the library folds into a rail of
+// covers. The library can also be dragged wider or narrower, or folded by clicking "Your Library".
+// Runs on resize and on appearance changes; it only reads one width, then sets variables/classes.
+function fitLayout() {
+  const b = document.body, W = b.clientWidth; // the body is zoomed, so this is in UI pixels
+  if (!W) return;
+  const room = W - 32; // 8 px padding on each side + the two 8 px gaps
+  const npOn = !!S.set.npOpen;
+  let sb = num(S.set.sbw, LAY.sbMin, LAY.sbMax, LAY.sbDef), np = npOn ? LAY.npMax : 0;
+  let short = LAY.mainMin - (room - sb - np);
+  if (short > 0 && npOn) { const d = Math.min(short, LAY.npMax - LAY.npMin); np -= d; short -= d; }
+  if (short > 0) { const d = Math.min(short, sb - LAY.sbMin); sb -= d; short -= d; }
+  if (short <= 0) sbPeek = false; // there's room again: back to normal behaviour
+  sbAuto = short > 0 && !sbPeek && !S.set.sbRail;
+  const rail = !!S.set.sbRail || sbAuto;
+  if (rail) { sb = LAY.rail; np = npOn ? clamp(room - sb - LAY.mainMin, LAY.npMin, LAY.npMax) : 0; }
+  const st = document.documentElement.style;
+  st.setProperty('--sbw', sb + 'px');
+  st.setProperty('--npw', (np || LAY.npMax) + 'px');
+  b.classList.toggle('sb-rail', rail);
+  b.classList.toggle('w-m', W < 1360);
+  b.classList.toggle('w-s', W < 1180);
+  b.classList.toggle('w-xs', W < 1000);
+  const main = room - sb - np; // a full track row needs ~820 px, without the date ~690 px
+  b.classList.toggle('main-m', main < 820);
+  b.classList.toggle('main-s', main < 690);
+  b.classList.toggle('main-xs', main < 480);
+  const lib = document.getElementById('sb-lib');
+  if (lib) lib.title = rail ? 'Expand Your Library' : 'Collapse Your Library';
+}
+// Click "Your Library" (or double-click the drag handle): fold the library into a rail, or open it
+function toggleLibrary() {
+  const b = document.body;
+  if (b.classList.contains('sb-rail')) { S.set.sbRail = false; sbPeek = true; } else { S.set.sbRail = true; sbPeek = false; }
+  saveSettings();
+  b.classList.add('sb-anim');
+  fitLayout();
+  clearTimeout(toggleLibrary.t);
+  toggleLibrary.t = setTimeout(() => b.classList.remove('sb-anim'), 260);
+}
+// Drag the gap right of the library to resize it; dragging it narrow enough folds it into the rail
+function setupLibraryGrip() {
+  const g = document.getElementById('sb-grip');
+  g.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    g.setPointerCapture(e.pointerId);
+    document.body.classList.add('sb-drag');
+    const zoom = num(S.set.scale, 0.75, 1.5, 1), left = $('#sidebar').getBoundingClientRect().left;
+    const startW = S.set.sbw; // folding keeps the width it had, for when it's opened again
+    let x = 0, raf = 0;
+    const apply = () => {
+      raf = 0;
+      if (x < (LAY.rail + LAY.sbMin) / 2) { S.set.sbRail = true; sbPeek = false; S.set.sbw = startW; }
+      else { S.set.sbRail = false; sbPeek = true; S.set.sbw = Math.round(clamp(x, LAY.sbMin, LAY.sbMax)); }
+      fitLayout();
+    };
+    const move = (ev) => { x = (ev.clientX - left) / zoom; if (!raf) raf = requestAnimationFrame(apply); };
+    const up = () => {
+      g.removeEventListener('pointermove', move); g.removeEventListener('pointerup', up); g.removeEventListener('pointercancel', up);
+      if (raf) { cancelAnimationFrame(raf); apply(); }
+      document.body.classList.remove('sb-drag');
+      saveSettings();
+    };
+    g.addEventListener('pointermove', move); g.addEventListener('pointerup', up); g.addEventListener('pointercancel', up);
+  });
+  g.addEventListener('dblclick', toggleLibrary);
 }
 // Live preview while editing a theme; null = show the saved choice. previewImgUrl is an object URL
 // for a picture chosen in the editor but not saved yet.
@@ -2831,7 +2907,7 @@ function renderRatedSidebar() {
   if (!box) return;
   box.replaceChildren(...[TOP, 5, 4, 3, 2, 1].map((n) => {
     const c = ratedIds(n).length, songs = `${c} song${c === 1 ? '' : 's'}`;
-    return h('button', { class: 'sb-item', dataset: { key: 'rated:' + n }, onclick: () => go({ v: 'rated', n }), oncontextmenu: (e) => { e.preventDefault(); go({ v: 'rated', n }, true); } },
+    return h('button', { class: 'sb-item', title: n === TOP ? TOP_NAME : `${n}-Star`, dataset: { key: 'rated:' + n }, onclick: () => go({ v: 'rated', n }), oncontextmenu: (e) => { e.preventDefault(); go({ v: 'rated', n }, true); } },
       ratedArt(n), h('div', { class: 'sb-meta' },
         h('div', { class: 'sb-title', text: n === TOP ? TOP_NAME : `${'★'.repeat(n)}${'☆'.repeat(5 - n)}  ${n}-Star` }),
         n === TOP ? h('div', { class: 'sb-sub' }, ic('sparkle'), `Smart · ${songs}`) : h('div', { class: 'sb-sub' }, ic('lock'), `Private · ${songs}`)));
@@ -2840,7 +2916,7 @@ function renderRatedSidebar() {
 }
 function sidebarPlaylist(p) {
   const key = plKey(p);
-  const b = h('button', { class: 'sb-item', draggable: 'true', dataset: { key: 'pl:' + key }, onclick: () => go({ v: 'playlist', id: key }), oncontextmenu: (e) => playlistMenu(e, p) },
+  const b = h('button', { class: 'sb-item', title: p.title || p.short_title || 'Playlist', draggable: 'true', dataset: { key: 'pl:' + key }, onclick: () => go({ v: 'playlist', id: key }), oncontextmenu: (e) => playlistMenu(e, p) },
     imgEl(artUrl(p.artwork_url || p.calculated_artwork_url || (p.user && p.user.avatar_url), 'large'), 'sb-art'),
     h('div', { class: 'sb-meta' }, h('div', { class: 'sb-title', text: p.title || p.short_title || 'Playlist' }), h('div', { class: 'sb-sub' }, p.sharing === 'private' ? ic('lock') : null, `${p.is_album ? 'Album' : 'Playlist'} · ${(p.user && p.user.username) || 'SoundCloud'}`)));
   b.addEventListener('dragstart', (e) => { e.dataTransfer.setData(FOLDER_DND, String(key)); e.dataTransfer.effectAllowed = 'move'; document.body.classList.add('dragging-pl'); });
@@ -2857,7 +2933,7 @@ function renderSidebar() {
     // simply aren't shown until they're back
     const pls = f.items.map((k) => byKey.get(k)).filter(Boolean);
     pls.forEach((p) => filed.add(String(plKey(p))));
-    const row = h('button', { class: 'sb-item sb-folder' + (f.open ? ' open' : ''), dataset: { folder: f.id }, title: f.open ? 'Close folder' : 'Open folder',
+    const row = h('button', { class: 'sb-item sb-folder' + (f.open ? ' open' : ''), dataset: { folder: f.id }, title: `${f.name} · ${f.open ? 'Close folder' : 'Open folder'}`,
       onclick: () => { f.open = !f.open; saveFolders(); renderSidebar(); },
       oncontextmenu: (e) => folderMenu(e, f) },
       h('div', { class: 'sb-art folder-art' }, ic('folder')),
@@ -4050,6 +4126,9 @@ function wire() {
   $$('.sb-link').forEach((b) => b.onclick = () => go({ v: b.dataset.route }));
   $('.sb-item[data-route="liked"]').dataset.key = 'liked';
   $('.sb-item[data-route="liked"]').onclick = () => go({ v: 'liked' });
+  $('#sb-lib').onclick = toggleLibrary;
+  setupLibraryGrip();
+  new ResizeObserver(() => fitLayout()).observe(document.body); // window size and UI scale changes
   const doSearch = debounce((q) => { if (!S.me) return; if (S.route.v === 'search') go({ v: 'search', q, tab: S.route.tab }, false, false); else go({ v: 'search', q }); }, 350);
   $('#search').addEventListener('input', (e) => doSearch(e.target.value.slice(0, 200)));
   $('#search').addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(e.target.value.slice(0, 200)); });

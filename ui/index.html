@@ -102,19 +102,20 @@
 <div id="layout">
   <aside id="sidebar" class="panel">
     <nav class="sb-nav">
-      <button class="sb-link" data-route="home"><svg class="ic"><use href="#i-home"/></svg><span>Home</span></button>
-      <button class="sb-link" data-route="feed"><svg class="ic"><use href="#i-feed"/></svg><span>Your Feed</span></button>
-      <button class="sb-link" data-route="search"><svg class="ic"><use href="#i-search"/></svg><span>Search</span></button>
+      <button class="sb-link" data-route="home" title="Home"><svg class="ic"><use href="#i-home"/></svg><span>Home</span></button>
+      <button class="sb-link" data-route="feed" title="Your Feed"><svg class="ic"><use href="#i-feed"/></svg><span>Your Feed</span></button>
+      <button class="sb-link" data-route="search" title="Search"><svg class="ic"><use href="#i-search"/></svg><span>Search</span></button>
     </nav>
-    <div class="sb-head"><svg class="ic"><use href="#i-lib"/></svg><span>Your Library</span><button class="round ghost sb-new" id="sb-new" title="Create playlist or folder"><svg class="ic"><use href="#i-plus"/></svg></button></div>
+    <div class="sb-head"><button class="sb-lib" id="sb-lib" title="Collapse Your Library"><svg class="ic"><use href="#i-lib"/></svg><span>Your Library</span></button><button class="round ghost sb-new" id="sb-new" title="Create playlist or folder"><svg class="ic"><use href="#i-plus"/></svg></button></div>
     <div class="sb-scroll" id="sb-scroll">
-      <button class="sb-item" data-route="liked"><div class="sb-art liked-art"><svg class="ic"><use href="#i-heart"/></svg></div><div class="sb-meta"><div class="sb-title">Liked Songs</div><div class="sb-sub" id="liked-count">Playlist</div></div></button>
+      <button class="sb-item" data-route="liked" title="Liked Songs"><div class="sb-art liked-art"><svg class="ic"><use href="#i-heart"/></svg></div><div class="sb-meta"><div class="sb-title">Liked Songs</div><div class="sb-sub" id="liked-count">Playlist</div></div></button>
       <div class="sb-group">Star Ratings</div>
       <div id="sb-rated"></div>
       <div class="sb-group" id="sb-pl-group">Playlists</div>
       <div id="sb-playlists"><div class="skeleton-line"></div><div class="skeleton-line"></div><div class="skeleton-line"></div></div>
     </div>
   </aside>
+  <div class="sb-grip" id="sb-grip" role="separator" aria-orientation="vertical" title="Drag to resize Your Library · double-click to fold it"></div>
 
   <main id="main" class="panel"><div id="view"></div></main>
 

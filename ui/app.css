@@ -77,6 +77,7 @@ body {
   overflow: hidden;
   display: grid;
   grid-template-rows: 52px minmax(0, 1fr) 92px;
+  grid-template-columns: minmax(0, 1fr); /* nothing may make the window wider than it is */
   user-select: none;
   -webkit-font-smoothing: antialiased;
 }
@@ -181,7 +182,15 @@ body.maximized .rz { display: none; }
 /* ============================================================================================
    Layout + panels
    ============================================================================================ */
-#layout { display: grid; grid-template-columns: var(--sbw, 300px) minmax(0, 1fr) var(--npw, 360px); gap: 8px; padding: 0 8px; min-height: 0; }
+/* --sbw / --npw come from fitLayout() in app.js (narrower panels, then a library rail, on small windows) */
+#layout { position: relative; display: grid; grid-template-columns: var(--sbw, 300px) minmax(0, 1fr) var(--npw, 360px); gap: 8px; padding: 0 8px; min-height: 0; }
+body.sb-anim #layout { transition: grid-template-columns .22s cubic-bezier(.2, .8, .2, 1); }
+/* drag handle in the gap between the library and the main view */
+.sb-grip { position: absolute; top: 0; bottom: 0; left: calc(8px + var(--sbw, 300px)); width: 8px; cursor: col-resize; z-index: 5; touch-action: none; }
+.sb-grip::after { content: ""; position: absolute; top: 14px; bottom: 14px; left: 3px; width: 2px; border-radius: 2px; background: var(--accent); opacity: 0; transition: opacity .15s; }
+.sb-grip:hover::after, body.sb-drag .sb-grip::after { opacity: .75; }
+body.sb-drag, body.sb-drag * { cursor: col-resize !important; }
+body.sb-anim .sb-grip { visibility: hidden; }
 body.np-hidden #layout { grid-template-columns: var(--sbw, 300px) minmax(0, 1fr) 0; }
 body.np-hidden #np { display: none; }
 .panel { background: var(--bg-2); backdrop-filter: var(--glass); -webkit-backdrop-filter: var(--glass); border: 1px solid var(--border); border-radius: var(--radius); min-height: 0; overflow: hidden; position: relative; }
@@ -200,6 +209,9 @@ body.see-through .searchbox:hover { background: color-mix(in srgb, color-mix(in 
 .sb-link.active { color: var(--fg); background: var(--bg-3); }
 .sb-link.active .ic { color: var(--accent); }
 .sb-head { display: flex; align-items: center; gap: 12px; padding: 14px 12px 6px; color: var(--fg-dim); font-weight: 700; }
+.sb-lib { display: flex; align-items: center; gap: 12px; min-width: 0; font-weight: 700; color: inherit; border-radius: 8px; transition: color .15s; }
+.sb-lib:hover { color: var(--fg); }
+.sb-lib span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sb-scroll { overflow-y: auto; overflow-x: hidden; flex: 1; padding-right: 2px; }
 .sb-group { padding: 14px 12px 6px; font-size: 11px; text-transform: uppercase; letter-spacing: 1.2px; color: var(--fg-mute); font-weight: 700; }
 .sb-item { display: flex; align-items: center; gap: 12px; width: 100%; padding: 6px 8px; border-radius: 10px; text-align: left; transition: background .15s; }
@@ -443,7 +455,8 @@ body.art-cover .grooves, body.art-cover .spindle { display: none; }
 /* ============================================================================================
    Player bar
    ============================================================================================ */
-#player { display: grid; grid-template-columns: minmax(300px, 1fr) minmax(380px, 720px) minmax(300px, 1fr); align-items: center; gap: 16px; padding: 0 16px; }
+/* the middle takes up to 40% (max 720 px) so the song info and volume keep room on smaller windows */
+#player { display: grid; grid-template-columns: minmax(0, 1fr) minmax(340px, min(720px, 40%)) minmax(0, 1fr); align-items: center; gap: 16px; padding: 0 16px; }
 .pl-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .mini-disc { width: 58px; height: 58px; flex: none; box-shadow: 0 6px 20px rgba(0,0,0,.5); }
 .mini-disc .spindle { width: 16%; }
@@ -451,7 +464,7 @@ body.art-cover .grooves, body.art-cover .spindle { display: none; }
 .pl-title { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pl-title:hover, .pl-artist:hover { text-decoration: underline; cursor: pointer; }
 .pl-artist { font-size: 12.5px; color: var(--fg-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
-.pl-badges { height: 15px; }
+.pl-badges { height: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .quality { font-size: 11px; color: var(--ok); font-weight: 600; letter-spacing: .2px; }
 .quality.preview { color: #f5a524; }
 .likebtn { display: grid; place-items: center; color: var(--fg-dim); flex: none; transition: transform .15s, color .15s; }
@@ -462,7 +475,8 @@ body.art-cover .grooves, body.art-cover .spindle { display: none; }
 .likebtn.pop { animation: pop .35s ease; }
 @keyframes pop { 40% { transform: scale(1.35); } }
 .wanted { padding: 5px 8px; border-radius: 8px; background: color-mix(in srgb, var(--bg) 55%, transparent); border: 1px solid var(--border); flex: none; }
-.pl-center { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+/* padding-bottom lifts the bar a little so the comment avatars under it don't touch the window edge */
+.pl-center { display: flex; flex-direction: column; align-items: center; gap: 6px; padding-bottom: 8px; }
 .pl-controls { display: flex; align-items: center; gap: 18px; }
 .ctl { width: 32px; height: 32px; display: grid; place-items: center; color: var(--fg-dim); position: relative; transition: color .12s, transform .12s; }
 .ctl .ic { width: 18px; height: 18px; }
@@ -749,8 +763,15 @@ textarea.field { height: 130px; padding: 10px 12px; width: 100%; resize: vertica
    Track row ⋯ button
    ============================================================================================ */
 .tr { grid-template-columns: 44px minmax(220px, 4fr) minmax(120px, 2fr) 120px 104px 86px; }
-/* narrow windows drop the uploader and date columns; must come after the rule above to win */
-@media (max-width: 1280px) { .tr { grid-template-columns: 44px minmax(200px, 4fr) 104px 86px; } .tr .c-album, .tr .c-date { display: none; } }
+/* a narrower main view (main-m / main-s, set by fitLayout) drops the date column, then the uploader too;
+   these must come after the rule above to win */
+body.main-m .tr { grid-template-columns: 44px minmax(220px, 4fr) minmax(120px, 2fr) 104px 86px; }
+body.main-m .tr .c-date { display: none; }
+body.main-s .tr { grid-template-columns: 44px minmax(140px, 4fr) 104px 86px; }
+body.main-s .tr .c-album, body.main-s .tr .c-date { display: none; }
+/* very narrow (the library opened by hand on a small window): the rating column goes too */
+body.main-xs .tr { grid-template-columns: 44px minmax(0, 1fr) 86px; }
+body.main-xs .tr > :nth-child(5) { display: none; }
 .tr .dur { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 .tr .rowmore { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; color: var(--fg-dim); opacity: 0; transition: opacity .12s, background .12s; }
 .tr .rowmore .ic { width: 18px; height: 18px; }
@@ -772,6 +793,41 @@ body.dragging-pl #sb-pl-group::after { content: ' · drop here to take out of a 
 .ctx-label { padding: 6px 12px 4px; font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: var(--fg-mute); font-weight: 700; }
 .sb-head .sb-new { margin-left: auto; width: 30px; height: 30px; }
 .sb-head .sb-new .ic { width: 18px; height: 18px; }
+
+/* Library folded into a rail of covers (small windows, or click "Your Library"); names show as tooltips */
+body.sb-rail #sidebar { padding: 10px 6px; }
+body.sb-rail .sb-link { justify-content: center; padding: 10px 0; }
+body.sb-rail .sb-link span, body.sb-rail .sb-lib span, body.sb-rail .sb-meta, body.sb-rail .sb-folder .chev, body.sb-rail .sb-folder-empty { display: none; }
+body.sb-rail .sb-head { flex-direction: column; gap: 4px; padding: 10px 0 6px; }
+body.sb-rail .sb-lib { padding: 8px; }
+body.sb-rail .sb-lib:hover { background: var(--bg-3); }
+body.sb-rail .sb-head .sb-new { margin: 0; }
+body.sb-rail .sb-scroll { padding-right: 0; scrollbar-width: none; }
+body.sb-rail .sb-scroll::-webkit-scrollbar { display: none; }
+body.sb-rail .sb-item { justify-content: center; padding: 5px 0; }
+/* section titles become thin dividers */
+body.sb-rail .sb-group { height: 1px; padding: 0; margin: 8px 10px; background: var(--border); font-size: 0; overflow: hidden; }
+body.sb-rail .sb-folder-kids { margin: 2px 0; padding: 0; border-left: 0; border-radius: 10px; background: var(--bg-3); }
+body.sb-rail .skeleton-line { margin: 6px 7px; }
+
+/* Player bar and title bar on small windows (w-m / w-s / w-xs, set by fitLayout from the UI's own width) */
+body.w-m #mini-viz { display: none; }
+body.w-s .pl-left .wanted, body.w-s .searchbox kbd { display: none; }
+body.w-xs .brand-name, body.w-xs .userchip span { display: none; }
+body.w-xs .userchip { padding-right: 3px; }
+body.w-xs .slider.vol { flex-basis: 72px; }
+body.w-xs .navbtns { margin-left: 2px; }
+/* playlist/profile headers follow the main view's width, not the window's */
+body.main-m .hero-title { font-size: clamp(32px, 4.2vw, 64px); }
+body.main-s .hero { gap: 18px; padding: 48px 20px 20px; }
+body.main-s .hero-art { width: 160px; height: 160px; }
+body.main-s .hero-title { font-size: 40px; letter-spacing: -1px; }
+body.main-s .hero-art.rated-art, body.main-s .art-edit-img.rated-art { font-size: 64px; }
+body.main-s .hero-art.liked-art .ic { width: 64px; height: 64px; }
+body.main-xs .hero-art { width: 120px; height: 120px; }
+body.main-xs .hero-title { font-size: 32px; }
+body.main-xs .hero-art.rated-art, body.main-xs .art-edit-img.rated-art { font-size: 48px; }
+body.main-xs .hero-art.liked-art .ic { width: 48px; height: 48px; }
 
 /* ============================================================================================
    Pop-up dialogs (above settings)

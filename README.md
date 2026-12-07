@@ -61,6 +61,8 @@
 - Stars **blink on hover**, wanted-level style (can be turned off)
 - **Create, rename and delete playlists**; add and remove songs; make them public or private; change their photo
 - **Folders** for your playlists: name them, drag playlists in (kept on this PC)
+- **Resizable library**: drag its edge, or click **Your Library** to fold it into a rail of covers; on small windows
+  (or a big UI scale) it folds by itself and the panels make room
 - **Save** other people's playlists to your library
 
 </td>
