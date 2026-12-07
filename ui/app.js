@@ -398,7 +398,7 @@ function parseThemeFile(txt) {
 }
 const FONTS = ['Segoe UI Variable Text', 'Segoe UI', 'Bahnschrift', 'Cascadia Code', 'Consolas', 'Georgia', 'Trebuchet MS', 'Verdana', 'Candara', 'Corbel', 'Franklin Gothic Medium', 'Arial Black', 'Ink Free', 'Segoe Print', 'Comic Sans MS'];
 
-const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true, starBlink: true, see: 0, comments: true, cmLive: true, autoplay: true, tray: true };
+const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true, starBlink: true, see: 0, comments: true, cmLive: true, autoplay: true, tray: true, art: 'disc' };
 let trayT = 0; // pending tray-state send (see the Tray section)
 const saved = store.get('cw.settings', {}) || {};
 const S = {
@@ -429,6 +429,7 @@ async function applyAppearance() {
   b.classList.toggle('no-glass', !S.set.glass);
   b.classList.toggle('no-adaptive', !S.set.adaptive);
   b.classList.toggle('no-spin', !S.set.spin);
+  b.classList.toggle('art-cover', S.set.art === 'cover');
   b.classList.toggle('no-motion', !S.set.motion);
   b.classList.toggle('no-star-blink', S.set.starBlink === false);
   const see = Math.round(num(S.set.see, 0, 90, 0));
@@ -1809,15 +1810,39 @@ function drawRing(cv) {
   x.strokeStyle = cachedGrad(cv, x, (x) => { const g = x.createLinearGradient(0, 0, W, W); g.addColorStop(0, TC.a); g.addColorStop(1, TC.b); return g; });
   x.lineCap = 'round'; x.lineWidth = W / 150;
   x.beginPath();
+  const square = S.set.art === 'cover';
   for (let i = 0; i < n; i++) {
+    // mirrored left/right: bar i and bar n-1-i show the same band
     const v = bands[i < n / 2 ? i : n - 1 - i];
-    const len = 4 + Math.pow(v, 1.5) * W * 0.11;
-    const a = (i / n) * Math.PI * 2 - Math.PI / 2;
-    const ca = Math.cos(a), sa = Math.sin(a);
-    x.moveTo(c + ca * r0, c + sa * r0);
-    x.lineTo(c + ca * (r0 + len), c + sa * (r0 + len));
+    const len = 4 + Math.pow(v, 1.5) * W * (square ? 0.09 : 0.11);
+    if (square) {
+      // New (square cover): bars stand straight out of the cover's edges, evenly spaced,
+      // clockwise from the top centre
+      const [px, py, nx, ny] = squarePoint((i + 0.5) / n, r0);
+      x.moveTo(c + px, c + py);
+      x.lineTo(c + px + nx * len, c + py + ny * len);
+    } else {
+      const a = (i / n) * Math.PI * 2 - Math.PI / 2;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      x.moveTo(c + ca * r0, c + sa * r0);
+      x.lineTo(c + ca * (r0 + len), c + sa * (r0 + len));
+    }
   }
   x.stroke();
+}
+// Point at fraction f (0–1) of the way round a square of half-size s, starting at the top centre
+// and going clockwise, with the outward direction there: [x, y, nx, ny].
+function squarePoint(f, s) {
+  let d = f * 8 * s;
+  if (d < s) return [d, -s, 0, -1];
+  d -= s;
+  if (d < 2 * s) return [s, -s + d, 1, 0];
+  d -= 2 * s;
+  if (d < 2 * s) return [s - d, s, 0, 1];
+  d -= 2 * s;
+  if (d < 2 * s) return [-s, s - d, -1, 0];
+  d -= 2 * s;
+  return [-s + d, -s, 0, -1];
 }
 function drawBars(cv, n) {
   const x = fitCanvas(cv), W = cv.width, H = cv.height;
@@ -3366,6 +3391,18 @@ function appearanceTab(body) {
   see.oninput = () => { S.set.see = Math.round(num(see.value, 0, 90, 0)); seeLabel.textContent = S.set.see + '%'; applyAppearance(); saveSettings(); };
   const fpsSel = h('select', { class: 'field' }, ...[24, 30, 60].map((v) => h('option', { value: String(v), text: v + ' fps', selected: Number(S.set.vizFps) === v })));
   fpsSel.onchange = () => { S.set.vizFps = Number(fpsSel.value); saveSettings(); };
+  // album art style: Legacy = the spinning record, New = the plain cover
+  const spinRow = toggleRow('Spinning discs', 'Album art spins like a record while playing.', 'spin');
+  spinRow.classList.add('sub-row');
+  spinRow.hidden = S.set.art === 'cover';
+  const artSeg = h('div', { class: 'seg' }, ...[['disc', 'Legacy'], ['cover', 'New']].map(([v, label]) => h('button', {
+    text: label, class: (S.set.art === 'cover') === (v === 'cover') ? 'on' : '',
+    onclick: (ev) => {
+      S.set.art = v; saveSettings(); applyAppearance(); wakeViz();
+      $$('button', artSeg).forEach((b) => b.classList.toggle('on', b === ev.currentTarget));
+      spinRow.hidden = v === 'cover';
+    },
+  })));
   const cmLiveRow = toggleRow('Pop up while playing', 'Show comments above the progress bar as the song reaches them. Off: they only appear when you hover their avatars.', 'cmLive', () => { if (!S.set.cmLive) hideCmPop(); });
   cmLiveRow.classList.add('sub-row');
   cmLiveRow.hidden = !S.set.comments;
@@ -3381,8 +3418,9 @@ function appearanceTab(body) {
     toggleRow('Glass panels', 'Frosted, translucent panels over the ambient background.', 'glass'),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Transparency' }), h('span', { text: 'Makes the theme’s panels see-through so the ambient colour shows behind them. 0% is the theme as designed. Themes with a background picture use their own Panels slider.' })), h('div', { class: 'cpair' }, see, seeLabel)),
     toggleRow('Adaptive colours', 'Tint the background with the current cover art.', 'adaptive'),
-    toggleRow('Spinning discs', 'Album art spins like a record while playing.', 'spin'),
-    toggleRow('Audio visualizer', 'Spectrum ring around the disc, bar meter and bass glow.', 'viz', wakeViz),
+    h('div', { class: 'row seg-row' }, h('div', { class: 'lbl' }, h('b', { text: 'Album art' }), h('span', { text: 'Legacy shows the cover as a spinning record. New shows the original square cover.' })), artSeg),
+    spinRow,
+    toggleRow('Audio visualizer', 'Spectrum ring around the album art, bar meter and bass glow.', 'viz', wakeViz),
     toggleRow('Background motion', 'Slowly drifting ambient colour blobs.', 'motion'),
     toggleRow('Blinking stars', 'Rating stars flash like a wanted level when you hover or rate. Off: they just light up.', 'starBlink'),
     toggleRow('Timed comments', 'Show SoundCloud comments as small avatars under the progress bar. Hover one to read it.', 'comments', () => { loadComments(S.current); cmLiveRow.hidden = !S.set.comments; }),
