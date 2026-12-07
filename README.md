@@ -31,12 +31,16 @@
 - **Audio quality setting**: Best available (AAC 256 kbps with Go+), Standard or Data saver
 - **16-band EQ** with presets from [squig.link](https://squig.link) and a limiter
 - **Adaptive colours** that follow the cover art
+- **Gapless playback**: the next song starts the moment one ends
+- **Crossfade** (1–12 s) with **Smart transitions** that use each song's waveform to skip silent endings and intros
 - **Autoplay**: when your playlist or queue ends, similar songs keep playing, like SoundCloud's autoplay station
 - **Timed comments** under the progress bar that pop up as the song reaches them (or only when you hover them); press **C** to comment at the current moment
 - **Your stats** in Settings → Account: hours in Cloudwave, listening time, most played songs and artists (kept on your PC)
 - **Discord status**: "Listening to Cloudwave" with song, cover and a Listen button
 - **Keeps playing in the tray** when you close the window (optional); right-click the icon for a mini player with
   progress bar, play/pause, previous/next and Exit
+- **Taskbar controls**: previous, play/pause and next under the taskbar preview, and the song name as the window title
+- **Go+ / Artist Pro badge** showing your plan and how long until it renews or ends
 
 </td>
 <td width="50%" valign="top">

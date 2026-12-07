@@ -398,7 +398,7 @@ function parseThemeFile(txt) {
 }
 const FONTS = ['Segoe UI Variable Text', 'Segoe UI', 'Bahnschrift', 'Cascadia Code', 'Consolas', 'Georgia', 'Trebuchet MS', 'Verdana', 'Candara', 'Corbel', 'Franklin Gothic Medium', 'Arial Black', 'Ink Free', 'Segoe Print', 'Comic Sans MS'];
 
-const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true, starBlink: true, see: 0, comments: true, cmLive: true, autoplay: true, tray: true, art: 'disc', sbw: 300, sbRail: false };
+const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true, starBlink: true, see: 0, comments: true, cmLive: true, autoplay: true, tray: true, art: 'disc', sbw: 300, sbRail: false, xfade: 0, xfSmart: true };
 let trayT = 0; // pending tray-state send (see the Tray section)
 // Responsive layout (see fitLayout): sizes in the UI's own pixels, i.e. after the UI scale
 const LAY = { sbMin: 240, sbMax: 420, sbDef: 300, rail: 72, npMin: 280, npMax: 360, mainMin: 520 };
@@ -486,6 +486,7 @@ function fitLayout() {
   b.classList.toggle('main-xs', main < 480);
   const lib = document.getElementById('sb-lib');
   if (lib) lib.title = rail ? 'Expand Your Library' : 'Collapse Your Library';
+  fitPlan();
 }
 // Click "Your Library" (or double-click the drag handle): fold the library into a rail, or open it
 function toggleLibrary() {
@@ -772,6 +773,72 @@ async function toggleLike(t) {
     paintLikes();
     toast('Could not update like: ' + e.message, true);
   }
+}
+
+// =============================================================================================
+// SoundCloud plan badge (Go+, Go, Artist Pro, Artist) in the title bar, with the time left.
+// Same calls soundcloud.com's own subscription page makes. Free accounts get no badge.
+// =============================================================================================
+const PLAN = { subs: [], timer: 0, next: 0, loaded: 0 };
+const DAY = 864e5;
+function planFrom(j, consumer) {
+  if (!j || typeof j !== 'object' || j.state !== 'active' || !j.package) return null;
+  const k = j.package, plan = String(k.plan || ''), tier = String(k.tier || '');
+  let label;
+  if (consumer) label = plan === 'consumer-high-tier' ? 'Go+' : plan === 'consumer-mid-tier' ? 'Go' : '';
+  else if (k.product === 'creator-subscription' && tier && tier !== 'free') label = tier === 'high' || /pro|unlimited/i.test(plan) ? 'Artist Pro' : 'Artist';
+  if (!label) return null;
+  const end = Date.parse(j.actual_end_date || (consumer ? j.expires_at : j.expiry_date) || '');
+  return { label, end: Number.isFinite(end) ? end : 0, renews: j.recurring === true && !j.actual_end_date, trial: j.trial === true };
+}
+function planLeft(s, now = Date.now()) {
+  const ms = s.end - now;
+  if (!s.end || ms <= 0) return '';
+  const n = ms < DAY ? Math.max(1, Math.ceil(ms / 36e5)) : Math.ceil(ms / DAY);
+  const span = `${n} ${ms < DAY ? 'hour' : 'day'}${n === 1 ? '' : 's'}`;
+  return s.renews ? `renews in ${span}` : `${span} left`;
+}
+function paintPlan() {
+  const box = $('#plan');
+  const now = Date.now();
+  box.replaceChildren(...PLAN.subs.map((s) => {
+    const left = planLeft(s, now);
+    const day = s.end ? new Date(s.end).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : '';
+    const full = s.label.startsWith('Artist') ? s.label : 'SoundCloud ' + s.label;
+    const tip = [full + (s.trial ? ' (free trial)' : ''), day ? (s.renews ? 'Renews automatically on ' : 'Ends on ') + day : '', 'Click to manage on SoundCloud'].filter(Boolean).join(' · ');
+    const soon = !s.renews && s.end && s.end - now < 3 * DAY;
+    return h('button', { class: 'plan-chip' + (soon ? ' soon' : ''), title: tip, onclick: () => sendIpc('open:https://soundcloud.com/you/subscriptions') },
+      h('b', { text: s.label }), left ? h('span', { class: 'plan-left', text: left }) : null);
+  }));
+  box.hidden = !PLAN.subs.length;
+  fitPlan();
+  // every 30 min: redraw the countdown; ask SoundCloud again after 6 hours, or once if a renewal
+  // or end date has passed since we last asked
+  clearTimeout(PLAN.timer);
+  PLAN.timer = setTimeout(() => {
+    const t = Date.now();
+    if (t >= PLAN.next || PLAN.subs.some((s) => s.end && s.end <= t && s.end > PLAN.loaded)) loadPlan(); else paintPlan();
+  }, 30 * 60e3);
+}
+// Short on room: first drop the countdowns, then whole badges from the end (never half a badge).
+function fitPlan() {
+  const box = $('#plan');
+  if (box.hidden) return;
+  const kids = [...box.children];
+  box.classList.remove('tight');
+  for (const k of kids) k.hidden = false;
+  if (box.scrollWidth <= box.clientWidth) return;
+  box.classList.add('tight');
+  for (let i = kids.length - 1; i > 0 && box.scrollWidth > box.clientWidth; i--) kids[i].hidden = true;
+}
+async function loadPlan() {
+  if (!S.me) return;
+  const get = (p) => api(p).catch(() => null);
+  const [c, a] = await Promise.all([get('/payments/consumer-subscriptions/active'), get('/payments/subscriptions/active')]);
+  PLAN.subs = [planFrom(c, true), planFrom(a, false)].filter(Boolean);
+  PLAN.loaded = Date.now();
+  PLAN.next = PLAN.loaded + 6 * 36e5;
+  paintPlan();
 }
 
 // =============================================================================================
@@ -1138,8 +1205,18 @@ async function toggleSavePlaylist(p, btn) {
 // =============================================================================================
 // Audio engine: MediaSource HLS loader + Web Audio graph (EQ, limiter, analyser)
 // =============================================================================================
-const audio = new Audio();
-audio.preload = 'auto';
+// Two players: `audio` is the song you hear and control; `spare` loads the next song for a
+// crossfade and, once the fade starts, the two swap (the old song fades out on `spare`). The
+// app's listeners are added with onAudio so they always follow `audio`.
+const mkAudio = () => { const a = new Audio(); a.preload = 'auto'; return a; };
+let audio = mkAudio(), spare = mkAudio();
+const AUDIO_EV = [];
+function onAudio(ev, fn) { AUDIO_EV.push([ev, fn]); audio.addEventListener(ev, fn); }
+function swapAudio() {
+  for (const [ev, fn] of AUDIO_EV) audio.removeEventListener(ev, fn);
+  [audio, spare] = [spare, audio];
+  for (const [ev, fn] of AUDIO_EV) audio.addEventListener(ev, fn);
+}
 const mseOK = (m) => { try { return !!(window.MediaSource && MediaSource.isTypeSupported(m)); } catch { return false; } };
 
 class HlsLoader {
@@ -1252,21 +1329,37 @@ class HlsLoader {
   }
 }
 
-const FX = { ctx: null, src: null, pre: null, lim: null, an: null, gf: [], pnodes: [] };
+// decks: each player's own gain (the crossfade), both feeding the same EQ → limiter → analyser
+const FX = { ctx: null, decks: null, pre: null, lim: null, an: null, gf: [], pnodes: [] };
+const deckGain = (el) => (FX.decks && FX.decks.get(el)) || null;
+// Sets a player's level now, dropping any fade still scheduled on it.
+function setGain(el, v) {
+  const g = deckGain(el);
+  if (!g) return;
+  g.gain.cancelScheduledValues(0);
+  g.gain.setValueAtTime(v, FX.ctx.currentTime);
+}
 function ensureGraph() {
   if (FX.ctx) { if (FX.ctx.state === 'suspended') FX.ctx.resume().catch(() => {}); return; }
   try {
     const C = new AudioContext({ latencyHint: 'playback' });
     FX.ctx = C;
-    FX.src = C.createMediaElementSource(audio);
     FX.pre = C.createGain();
+    const decks = new Map();
+    for (const el of [audio, spare]) {
+      const g = C.createGain();
+      C.createMediaElementSource(el).connect(g);
+      g.connect(FX.pre);
+      decks.set(el, g);
+    }
+    decks.get(spare).gain.value = 0; // the spare player stays silent until a crossfade
+    FX.decks = decks;
     FX.lim = C.createDynamicsCompressor();
     FX.lim.threshold.value = -1; FX.lim.knee.value = 0; FX.lim.ratio.value = 20; FX.lim.attack.value = 0.002; FX.lim.release.value = 0.08;
     FX.an = C.createAnalyser();
     FX.an.fftSize = 2048;
     FX.an.smoothingTimeConstant = 0.78;
     FX.gf = GEQ_F.map((f) => { const b = C.createBiquadFilter(); b.type = 'peaking'; b.frequency.value = f; b.Q.value = GEQ_Q; b.gain.value = 0; return b; });
-    FX.src.connect(FX.pre);
     FX.an.connect(C.destination);
     rebuildChain();
   } catch (e) { console.warn('audio graph unavailable', e); }
@@ -1409,9 +1502,41 @@ function qualityLabel(tc) {
     : (tc.format.mime_type || '').split(';')[0].replace('audio/', '').toUpperCase();
 }
 function setLoading(on) { P.loading = on; $('#btn-play').classList.toggle('loading', on); }
+function showQuality(tc) {
+  const q = $('#pl-quality');
+  q.textContent = qualityLabel(tc);
+  q.classList.toggle('preview', !!tc.snipped);
+  P.snipped = !!tc.snipped;
+}
+
+// Finds the best stream SoundCloud gives us for `t` and starts loading it into the player `el`.
+// Returns null once `alive()` says the result is no longer wanted (another song was picked).
+async function openStream(t, el, alive, onFatal) {
+  if (!t.media || !t.track_authorization) {
+    const arr = await api('/tracks?ids=' + t.id);
+    const f = Array.isArray(arr) ? arr[0] : null;
+    if (f) Object.assign(t, f);
+  }
+  if (!alive()) return null;
+  const cands = rankTranscodings(t);
+  if (!cands.length) throw new Error(t.policy === 'BLOCK' ? 'not available in your region' : 'no playable stream');
+  // If SoundCloud refuses one stream, fall back to the next best instead of skipping the song.
+  let tc = null, info = null, lastErr = null;
+  for (const c of cands.slice(0, 4)) {
+    try { info = await post('/resolve', { u: c.url, a: t.track_authorization || '', p: c.format.protocol }); tc = c; break; } catch (e) { lastErr = e; }
+    if (!alive()) return null;
+  }
+  if (!alive()) return null;
+  if (!tc) throw lastErr || new Error('no playable stream');
+  let hls = null;
+  if (info.kind === 'progressive') el.src = '/media?u=' + enc(info.url);
+  else { hls = new HlsLoader(el); hls.start(info, tc.format.mime_type, onFatal); }
+  return { tc, hls };
+}
 
 async function loadTrack(t, autoplay = true, startAt = 0) {
   const id = ++P.loadId;
+  xfReset(); // a song picked by hand (or a reload) ends any crossfade
   S.current = t;
   P.resume = null;
   ensureGraph();
@@ -1419,41 +1544,21 @@ async function loadTrack(t, autoplay = true, startAt = 0) {
   audio.pause();
   audio.removeAttribute('src');
   audio.load();
+  setGain(audio, 1);
   updateNowPlaying();
   setLoading(true);
   try {
-    let full = t;
-    if (!t.media || !t.track_authorization) {
-      const arr = await api('/tracks?ids=' + t.id);
-      const f = Array.isArray(arr) ? arr[0] : null;
-      if (f) { Object.assign(t, f); full = t; }
-    }
-    if (id !== P.loadId) return;
+    const r = await openStream(t, audio, () => id === P.loadId, (e) => { if (id === P.loadId) failTrack(t, e, id); });
+    if (!r) return;
     paintCommentBtn(); // whether comments are allowed is only known now for some songs
-    const cands = rankTranscodings(full);
-    if (!cands.length) throw new Error(full.policy === 'BLOCK' ? 'not available in your region' : 'no playable stream');
-    // If SoundCloud refuses one stream, fall back to the next best instead of skipping the song.
-    let tc = null, info = null, lastErr = null;
-    for (const c of cands.slice(0, 4)) {
-      try { info = await post('/resolve', { u: c.url, a: full.track_authorization || '', p: c.format.protocol }); tc = c; break; } catch (e) { lastErr = e; }
-      if (id !== P.loadId) return;
-    }
-    if (id !== P.loadId) return;
-    if (!tc) throw lastErr || new Error('no playable stream');
-    const q = $('#pl-quality');
-    q.textContent = qualityLabel(tc);
-    q.classList.toggle('preview', !!tc.snipped);
-    if (info.kind === 'progressive') audio.src = '/media?u=' + enc(info.url);
-    else {
-      P.hls = new HlsLoader(audio);
-      P.hls.start(info, tc.format.mime_type, (e) => { if (id === P.loadId) failTrack(t, e, id); });
-    }
+    showQuality(r.tc);
+    P.hls = r.hls;
     if (startAt > 0) audio.addEventListener('loadedmetadata', () => { if (id === P.loadId) audio.currentTime = startAt; }, { once: true });
     if (autoplay) await playSafe();
     else setLoading(false);
     P.fails = 0;
   } catch (e) {
-    if (id === P.loadId) failTrack(t, e, id);
+    if (id === P.loadId) { paintCommentBtn(); failTrack(t, e, id); }
   }
 }
 function failTrack(t, e, id) {
@@ -1507,6 +1612,9 @@ function playPos(pos) {
 function next(auto) {
   const q = S.queue;
   if (auto && S.set.repeat === 'one' && S.current) { audio.currentTime = 0; playSafe().catch(() => {}); return; }
+  // the crossfade already loaded the next song: switch to it without a gap
+  const n = upcoming();
+  if (xfReady(n)) return xfStart(n, auto ? 0.05 : 0.12);
   if (q.pos + 1 < q.order.length) return playPos(q.pos + 1);
   if (S.set.repeat === 'all' && q.order.length) {
     if (S.set.shuffle) q.order = shuffled(q.order);
@@ -1619,23 +1727,222 @@ function addToQueue(t) {
   toast('Added to queue');
 }
 
+// ---- Gapless playback and crossfade ---------------------------------------------------------
+// The next song is loaded on the spare player ~25 s ahead, so it starts the moment this one
+// ends (gapless, like Spotify with Crossfade off). With Crossfade on, it starts that many seconds
+// early while this one fades out. With Smart transitions, SoundCloud's waveform of each song
+// says where the music really ends (and whether it starts with silence), so silent endings don't
+// count towards the fade. Pausing, seeking or picking a song mid-fade ends the old song at once.
+const XF = { prep: null, tail: null, gen: 0, gapT: 0 };
+const XF_AHEAD = 25; // seconds before the fade to start loading the next song
+const xfSecs = () => (FX.decks ? Math.round(num(S.set.xfade, 0, 12, 0)) : 0);
+
+// The song next(true) would play, if a crossfade into it makes sense.
+function upcoming() {
+  const q = S.queue;
+  if (S.set.repeat === 'one' || q.pos + 1 >= q.order.length) return null;
+  const t = q.tracks[q.order[q.pos + 1]];
+  return t && t.id && isTrack(t) ? { pos: q.pos + 1, t } : null;
+}
+
+// Waveforms: where the music starts and ends, as fractions of the song (null if unknown).
+const WAVE = new Map(); // track id → { v, p }
+function parseWave(j) {
+  const s = j && Array.isArray(j.samples) ? j.samples : null;
+  if (!s || s.length < 100 || s.length > 20000) return null;
+  let max = 0;
+  for (const v of s) if (typeof v === 'number' && v > max) max = v;
+  if (!(max > 0)) return null;
+  const quiet = Math.max(1, max * 0.025); // about −32 dB below the loudest moment
+  const loud = (v) => typeof v === 'number' && v > quiet;
+  let a = 0, b = s.length - 1;
+  while (a < s.length && !loud(s[a])) a++;
+  while (b > a && !loud(s[b])) b--;
+  return a < b ? { lead: a / s.length, end: (b + 1) / s.length } : null;
+}
+function waveLoad(t) {
+  const id = Number(t && t.id);
+  if (!id) return Promise.resolve(null);
+  let e = WAVE.get(id);
+  if (!e) {
+    e = { v: null, p: null };
+    const u = typeof t.waveform_url === 'string' ? t.waveform_url.replace(/\.png$/, '.json') : '';
+    e.p = /^https:\/\/wave\.sndcdn\.com\/[\w-]+\.json$/.test(u)
+      ? fetch('/media?u=' + enc(u)).then((r) => (r.ok ? r.json() : null)).then((j) => (e.v = parseWave(j))).catch(() => null)
+      : Promise.resolve(null);
+    WAVE.set(id, e);
+    if (WAVE.size > 300) WAVE.delete(WAVE.keys().next().value);
+  }
+  return e.p;
+}
+const waveNow = (t) => { const e = WAVE.get(Number(t && t.id)); return e ? e.v : null; };
+// Where this song's music ends, in seconds of a song `dur` long.
+function musicEnd(t, dur) {
+  const w = S.set.xfSmart !== false ? waveNow(t) : null;
+  // ignore odd waveforms that would cut more than a third of the song
+  if (w && w.end < 1 && (1 - w.end) * dur < dur / 3) return Math.min(dur, w.end * dur + 0.3);
+  return dur;
+}
+
+function once(el, ev, ms = 20000) {
+  return new Promise((res, rej) => {
+    const off = () => { clearTimeout(tm); el.removeEventListener(ev, ok); el.removeEventListener('error', bad); };
+    const ok = () => { off(); res(); };
+    const bad = () => { off(); rej(new Error('media error')); };
+    const tm = setTimeout(() => { off(); rej(new Error('timed out')); }, ms);
+    el.addEventListener(ev, ok);
+    el.addEventListener('error', bad);
+  });
+}
+function clearPlayer(el, hls) {
+  if (hls) hls.stop();
+  el.pause();
+  el.removeAttribute('src');
+  el.load();
+}
+
+// Load the next song into the spare player, silent and ready at its first note.
+function xfPrepare(t) {
+  xfDrop();
+  const gen = ++XF.gen, el = spare;
+  const p = XF.prep = { t, el, gen, ready: false, failed: false, hls: null, tc: null, live: 0 };
+  const alive = () => XF.gen === gen;
+  setGain(el, 0);
+  el.volume = audio.volume;
+  (async () => {
+    // a silent intro is only skipped with Crossfade on (the setting lives with it)
+    const w = S.set.xfSmart !== false && xfSecs() ? await waveLoad(t) : null;
+    if (!alive()) return;
+    const onFatal = (e) => {
+      if (XF.prep === p) { p.failed = true; clearPlayer(el, p.hls); p.hls = null; }
+      else if (p.live && p.live === P.loadId) failTrack(t, e, P.loadId); // it was already playing
+    };
+    const r = await openStream(t, el, alive, onFatal);
+    if (!r) return;
+    p.hls = r.hls; p.tc = r.tc;
+    if (el.readyState < 1) await once(el, 'loadedmetadata');
+    if (!alive()) return;
+    // skip a silent intro (up to 6 s); the fade-in covers the rest
+    const lead = w && Number.isFinite(el.duration) ? w.lead * el.duration - 0.1 : 0;
+    if (lead > 0.3 && lead <= 6) { el.currentTime = lead; await once(el, 'seeked'); }
+    if (el.readyState < 3) await once(el, 'canplay');
+    if (alive()) p.ready = true;
+  })().catch(() => {
+    if (XF.prep === p) { p.failed = true; clearPlayer(el, p.hls); p.hls = null; } // the normal song change handles it
+  });
+}
+// Forget a prepared song (the queue changed, or a song was picked by hand).
+function xfDrop() {
+  gapCancel();
+  const p = XF.prep;
+  XF.prep = null;
+  XF.gen++;
+  if (p && p.el === spare) clearPlayer(spare, p.hls);
+}
+const xfReady = (n) => !!(n && XF.prep && XF.prep.ready && XF.prep.t === n.t && FX.ctx);
+
+// Hand over to the prepared song: it becomes the current one now and fades in over `len`
+// seconds while the old one fades out on the spare player.
+function xfStart(n, len) {
+  const p = XF.prep, C = FX.ctx;
+  XF.prep = null;
+  gapCancel();
+  xfEndTail();
+  const old = audio, oldHls = P.hls;
+  swapAudio(); // audio = the new song; controls, progress, stats and comments follow it
+  P.hls = p.hls; P.resume = null; P.fails = 0;
+  p.live = ++P.loadId;
+  const q = S.queue;
+  q.pos = n.pos;
+  if (q.auto && q.auto.has(q.order[n.pos]) && q.name !== AUTO_NAME) { q.name = AUTO_NAME; q.route = null; $('#np-ctx').textContent = AUTO_NAME; }
+  S.current = n.t;
+  updateNowPlaying();
+  showQuality(p.tc);
+  paintCommentBtn();
+  setLoading(false);
+  autoplayPrefetch();
+  // equal-power curves keep the overall loudness even through the blend
+  const k = 64, up = new Float32Array(k), down = new Float32Array(k);
+  for (let i = 0; i < k; i++) { const x = i / (k - 1); up[i] = Math.sin(x * Math.PI / 2); down[i] = Math.cos(x * Math.PI / 2); }
+  const at = C.currentTime + 0.02;
+  for (const [el, curve] of [[audio, up], [old, down]]) {
+    const g = deckGain(el).gain;
+    g.cancelScheduledValues(0);
+    g.setValueAtTime(curve[0], C.currentTime);
+    g.setValueCurveAtTime(curve, at, len);
+  }
+  XF.tail = { el: old, hls: oldHls, timer: setTimeout(xfEndTail, (len + 0.3) * 1000) };
+  playSafe().catch(() => {});
+}
+// Stop the old song that's fading out, and make sure the current one is at full level.
+function xfEndTail() {
+  const tl = XF.tail;
+  if (!tl) return;
+  XF.tail = null;
+  clearTimeout(tl.timer);
+  clearPlayer(tl.el, tl.hls);
+  setGain(tl.el, 0);
+  setGain(audio, 1);
+}
+function xfReset() { xfEndTail(); xfDrop(); }
+
+// Gapless: progress updates come only ~4×/s, so the switch is timed to land just before the
+// last note instead of waiting for 'ended' (which still switches if this timer is late).
+const GAP_EARLY = 0.05; // seconds before the end to start the next song, covering its start-up
+function gapCancel() { clearTimeout(XF.gapT); XF.gapT = 0; }
+function gapArm(now) {
+  const d = audio.duration, rate = audio.playbackRate || 1;
+  if (XF.gapT || !Number.isFinite(d)) return;
+  const left = (d - now) / rate;
+  if (left > 0.6) return;
+  const el = audio;
+  XF.gapT = setTimeout(() => {
+    XF.gapT = 0;
+    if (audio !== el || audio.paused || XF.tail) return;
+    const n = upcoming();
+    if (xfReady(n)) xfStart(n, 0.03);
+  }, Math.max(0, (left - GAP_EARLY) * 1000));
+}
+
+// Runs with the progress updates (~4×/s while playing).
+function xfTick() {
+  if (XF.tail || audio.paused || P.resume || P.loading) return;
+  const n = upcoming(), t = S.current;
+  if (!n || !t || P.snipped || !FX.decks) { if (XF.prep) xfDrop(); return; }
+  const dur = curDur(), now = audio.currentTime;
+  if (!(dur > 0)) return;
+  // crossfade only songs long enough to blend; the rest (and Crossfade off) go gapless
+  const X = dur > xfSecs() * 2 + 4 ? xfSecs() : 0;
+  if (X) waveLoad(t);
+  const end = X ? musicEnd(t, dur) : dur;
+  if (now < end - X - XF_AHEAD) return;
+  if (!XF.prep || XF.prep.t !== n.t) xfPrepare(n.t);
+  else if (!XF.prep.ready) return;
+  else if (!X) gapArm(now);
+  else if (now >= end - X) xfStart(n, Math.max(1, Math.min(X, end - now)));
+}
+onAudio('timeupdate', xfTick);
+onAudio('pause', () => { gapCancel(); xfEndTail(); });
+onAudio('seeking', () => { gapCancel(); xfEndTail(); });
+onAudio('ratechange', gapCancel);
+
 // A running AudioContext keeps the audio thread busy even in silence, so park it shortly after pause.
 let suspendT = 0;
-audio.addEventListener('play', () => {
+onAudio('play', () => {
   clearTimeout(suspendT);
   if (FX.ctx && FX.ctx.state === 'suspended') FX.ctx.resume().catch(() => {});
   document.body.classList.add('is-playing'); setIcon($('#btn-play'), 'pause'); mediaState(); wakeViz();
 });
-audio.addEventListener('pause', () => {
+onAudio('pause', () => {
   document.body.classList.remove('is-playing'); setIcon($('#btn-play'), 'play'); mediaState(); saveLast();
   decay = 15; wakeViz();
   clearTimeout(suspendT);
   suspendT = setTimeout(() => { if (audio.paused && FX.ctx && FX.ctx.state === 'running') FX.ctx.suspend().catch(() => {}); }, 2000);
 });
-audio.addEventListener('playing', () => setLoading(false));
-audio.addEventListener('waiting', () => setLoading(true));
-audio.addEventListener('canplay', () => { if (!audio.paused) setLoading(false); });
-audio.addEventListener('ended', () => next(true));
+onAudio('playing', () => setLoading(false));
+onAudio('waiting', () => setLoading(true));
+onAudio('canplay', () => { if (!audio.paused) setLoading(false); });
+onAudio('ended', () => next(true));
 
 // ---- Discord status ------------------------------------------------------------------------
 // Sends a small description of the current track to the app shell, which validates it and shows
@@ -1660,16 +1967,16 @@ const discordUpdate = debounce(() => {
   }));
   discordSent = true;
 }, 700);
-for (const ev of ['playing', 'pause', 'seeked']) audio.addEventListener(ev, discordUpdate);
+for (const ev of ['playing', 'pause', 'seeked']) onAudio(ev, discordUpdate);
 
 // ---- Tray ---------------------------------------------------------------------------------------
 // With "Keep playing in the tray" on, closing the window hides it next to the clock. The tray
 // icon's mini player shows what this sends: sent on changes only, it counts the seconds itself.
+// Sent with the tray off too: the window title and the taskbar's Play/Pause button follow it.
 const trayOn = () => S.set.tray !== false;
 function sendTray() { sendIpc('tray:' + (trayOn() ? '1' : '0')); trayState(); }
 function trayState() { clearTimeout(trayT); trayT = setTimeout(sendTrayState, 120); }
 function sendTrayState() {
-  if (!trayOn()) return;
   const t = S.current, cs = getComputedStyle(document.documentElement), v = (n) => cs.getPropertyValue(n).trim();
   sendIpc('tray-state:' + JSON.stringify({
     title: t ? String(t.title || '').slice(0, 200) : '',
@@ -1683,9 +1990,9 @@ function sendTrayState() {
     c: { bg: v('--bg'), surface: v('--solid'), fg: v('--fg'), dim: v('--fg-dim'), accent: v('--accent'), accent2: v('--accent-2') },
   }));
 }
-for (const ev of ['play', 'pause', 'playing', 'waiting', 'seeked', 'durationchange', 'emptied']) audio.addEventListener(ev, trayState);
+for (const ev of ['play', 'pause', 'playing', 'waiting', 'seeked', 'durationchange', 'emptied']) onAudio(ev, trayState);
 
-audio.addEventListener('error', () => {
+onAudio('error', () => {
   if (!audio.getAttribute('src') || !S.current) return;
   const err = audio.error;
   failTrack(S.current, new Error(err ? `media error ${err.code}` : 'media error'), P.loadId);
@@ -1934,7 +2241,7 @@ function updateProgress() {
   if ($('#t-dur').textContent !== b2) $('#t-dur').textContent = b2;
 }
 // <audio> already fires timeupdate ~4×/s while playing; that's all the progress bar needs.
-for (const ev of ['timeupdate', 'durationchange', 'seeking', 'seeked', 'emptied', 'loadedmetadata', 'progress']) audio.addEventListener(ev, updateProgress);
+for (const ev of ['timeupdate', 'durationchange', 'seeking', 'seeked', 'emptied', 'loadedmetadata', 'progress']) onAudio(ev, updateProgress);
 
 // =============================================================================================
 // Timed comments: avatars under the progress bar, a bubble as the song reaches each one, and
@@ -2046,8 +2353,8 @@ function cmTick() {
   const dur = curDur() * 1000;
   if (hits.length && dur > 0) showCmPop(hits, hits[hits.length - 1].ts / dur, true);
 }
-audio.addEventListener('timeupdate', cmTick);
-audio.addEventListener('durationchange', () => renderCmMarkers());
+onAudio('timeupdate', cmTick);
+onAudio('durationchange', () => renderCmMarkers());
 window.addEventListener('resize', debounce(() => renderCmMarkers(), 200));
 
 function paintCommentBtn() {
@@ -2219,9 +2526,9 @@ function statsListen() {
   if (!STATS.cur.counted && STATS.cur.ms >= need) { STATS.cur.counted = true; tr.n++; d.plays++; if (ar) ar.n++; }
   STATS.dirty = true;
 }
-audio.addEventListener('timeupdate', statsListen);
+onAudio('timeupdate', statsListen);
 // repeat-one restarts the same load: that's a new play
-audio.addEventListener('seeked', () => { if (STATS.cur && audio.currentTime < 1) STATS.cur = null; });
+onAudio('seeked', () => { if (STATS.cur && audio.currentTime < 1) STATS.cur = null; });
 function saveStats() {
   if (!STATS.d || !STATS.dirty) return Promise.resolve();
   if (STATS.saving) return STATS.saving;
@@ -2285,7 +2592,7 @@ function setVolume(v) {
 }
 function paintVolume() {
   const v = S.set.muted ? 0 : S.set.volume;
-  audio.volume = v * v; // perceptual curve
+  audio.volume = spare.volume = v * v; // perceptual curve; both players, so a fade keeps it
   $('#vol-fill').style.transform = `scaleX(${v.toFixed(3)})`;
   $('#vol .knob').style.left = v * 100 + '%';
   setIcon($('#btn-mute'), v === 0 ? 'mute' : v < 0.5 ? 'vol-low' : 'vol');
@@ -3334,12 +3641,28 @@ function audioTab(body) {
     // switch the current song over at the same position
     if (S.current && audio.getAttribute('src') !== null) loadTrack(S.current, !audio.paused, audio.currentTime || 0);
   };
+  // Crossfade: 0 (off) to 12 seconds; Smart transitions only matters while it's on
+  const xfVal = () => Math.round(num(S.set.xfade, 0, 12, 0));
+  const xfText = (v) => (v ? v + ' s' : 'Off');
+  const xf = h('input', { type: 'range', min: '0', max: '12', step: '1', value: String(xfVal()), class: 'range', 'aria-label': 'Crossfade length' });
+  const xfLabel = h('span', { class: 'rlabel', text: xfText(xfVal()) });
+  const smartRow = toggleRow('Smart transitions', 'Uses SoundCloud’s waveform of each song to start the fade where the music actually ends, so silent endings and intros don’t leave a gap.', 'xfSmart', () => xfDrop());
+  smartRow.style.display = xfVal() ? '' : 'none';
+  xf.oninput = () => {
+    S.set.xfade = Math.round(num(xf.value, 0, 12, 0));
+    xfLabel.textContent = xfText(S.set.xfade);
+    smartRow.style.display = S.set.xfade ? '' : 'none';
+    if (!S.set.xfade) xfDrop();
+    saveSettings();
+  };
   body.append(
     h('h3', { text: 'Audio quality' }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Stream quality' }), qHelp), qSel),
     h('p', { class: 'help', text: (nowQ ? `Now playing: ${nowQ}. ` : '') + 'SoundCloud only offers the 256 kbps stream to Go+ subscribers; without Go+, Best available plays the best stream you get.' }),
     h('h3', { text: 'Playback' }),
     toggleRow('Autoplay', 'When your queue or playlist ends, keep playing similar songs, like SoundCloud’s autoplay station. Repeat all still loops instead.', 'autoplay', () => { if (S.set.autoplay) autoplayPrefetch(); else autoplayDrop(); }),
+    h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Crossfade' }), h('span', { text: 'Blend each song into the next: the next one fades in while this one fades out. When it\'s off, the next song starts the instant this one ends, with no gap. Skipping a song or picking one yourself always switches straight away.' })), h('div', { class: 'cpair' }, xf, xfLabel)),
+    smartRow,
     h('h3', { text: 'Equalizer' }),
     h('p', { class: 'help', text: '16-band graphic EQ or up to 16 parametric filters, processed in real time. Double-click a slider to reset it; scroll to nudge by 0.5 dB.' }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Enable equalizer' }), h('span', { text: 'Bypass to hear the original stream.' })), sw(e.enabled, (v) => { e.enabled = v; eqChanged(true); })),
@@ -4087,6 +4410,7 @@ async function startApp(me) {
   loadStats();
   await loadRatings();
   loadLiked();
+  loadPlan();
   loadReposts();
   loadPlaylists();
   const last = store.get('cw.last', null);

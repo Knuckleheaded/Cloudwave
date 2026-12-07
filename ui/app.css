@@ -153,6 +153,15 @@ body.maximized .rz { display: none; }
 .brand .logo { width: 26px; height: 26px; filter: drop-shadow(0 0 10px color-mix(in srgb, var(--accent) 55%, transparent)); }
 .brand-name { background: linear-gradient(90deg, var(--fg), color-mix(in srgb, var(--accent) 70%, var(--fg))); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .navbtns { display: flex; gap: 6px; margin-left: 10px; }
+/* SoundCloud plan badge(s); clipped rather than pushing the title bar wider on small windows */
+.plan { display: flex; gap: 6px; min-width: 0; overflow: hidden; }
+.plan[hidden], .plan-chip[hidden], .plan.tight .plan-left { display: none; }
+.plan-chip { display: flex; align-items: center; gap: 7px; flex: none; height: 28px; padding: 0 11px; border-radius: 999px; font-size: 12px; white-space: nowrap; color: var(--fg-dim);
+  background: color-mix(in srgb, var(--accent) 12%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border)); transition: background .15s, color .15s; }
+.plan-chip b { font-family: var(--font-display); font-weight: 800; color: var(--fg); letter-spacing: .2px; }
+.plan-chip:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); color: var(--fg); }
+.plan-chip.soon { border-color: color-mix(in srgb, var(--star) 70%, var(--border)); }
+.plan-chip.soon .plan-left { color: var(--star); }
 .round { width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; background: var(--bg-3); color: var(--fg-dim); transition: background .15s, color .15s, transform .15s; }
 .round:hover { color: var(--fg); background: var(--bg-4); transform: scale(1.05); }
 .round.ghost { background: transparent; }

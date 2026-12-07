@@ -3,6 +3,7 @@
 mod discord;
 mod dpapi;
 mod net;
+mod thumbbar;
 mod tray;
 mod update;
 
@@ -625,6 +626,13 @@ fn tray_tip(v: &serde_json::Value) -> String {
     }
 }
 
+/// Window (taskbar) title from the tray text: no control characters, at most 200 characters.
+fn window_title(tip: &str) -> String {
+    let t: String = tip.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect();
+    let t = t.trim();
+    if t.is_empty() { "Cloudwave".into() } else { t.into() }
+}
+
 /// True if another Cloudwave (1.4.2 or later) is running right now. The named mutex lives as long
 /// as this process does.
 fn another_instance_running() -> bool {
@@ -715,6 +723,9 @@ fn main() {
         .with_taskbar_icon(Some(big))
         .build(&event_loop)
         .expect("failed to create window");
+    // before the WebView is built: creating it pumps messages, and Explorer's "taskbar button
+    // created" message may already arrive then
+    thumbbar::init(window.hwnd(), proxy.clone());
 
     let mut main_ctx = WebContext::new(Some(data_dir.join("webview")));
     let st = state.clone();
@@ -943,8 +954,15 @@ fn main() {
                     let raw = &m[11..];
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
                         if v.is_object() && raw.len() <= 8192 {
+                            let tip = tray_tip(&v);
+                            // the taskbar shows the song, like SoundCloud does in a browser tab
+                            let title = window_title(&tip);
+                            if window.title() != title {
+                                window.set_title(&title);
+                            }
+                            thumbbar::set_playing(v.get("playing").and_then(|x| x.as_bool()).unwrap_or(false));
                             if let Some(t) = tray.as_mut() {
-                                t.set_tip(&tray_tip(&v));
+                                t.set_tip(&tip);
                             }
                             np_state = v.to_string();
                             if let Some(p) = &popup {
@@ -1092,6 +1110,7 @@ fn main() {
                 // take the icon away now rather than leaving a dead one by the clock
                 popup = None;
                 tray = None;
+                thumbbar::shutdown();
             }
             Event::UserEvent(UserEvent::LoginIpc(msg)) => {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg) {
