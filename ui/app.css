@@ -394,12 +394,8 @@ body.no-spin .disc, body.no-spin .imm-disc, body.no-spin .mini-disc { animation:
   conic-gradient(from 30deg, rgba(255,255,255,0) 0deg, rgba(255,255,255,.18) 40deg, rgba(255,255,255,0) 90deg, rgba(255,255,255,0) 180deg, rgba(255,255,255,.12) 220deg, rgba(255,255,255,0) 270deg); mix-blend-mode: overlay; }
 .spindle { position: absolute; left: 50%; top: 50%; width: 9%; aspect-ratio: 1; transform: translate(-50%, -50%); border-radius: 50%; background: radial-gradient(circle, var(--bg) 0 35%, #ddd 38% 55%, #888 60%, #333 100%); box-shadow: 0 0 0 2px rgba(0,0,0,.4); }
 @keyframes spin { to { transform: rotate(360deg); } }
-/* "New" album art: the original square cover instead of a spinning record */
-body.art-cover .disc, body.art-cover .imm-disc, body.art-cover .mini-disc { animation: none; border-radius: 14px; will-change: auto; }
-body.art-cover .mini-disc { border-radius: 8px; }
-body.art-cover .imm-disc { border-radius: 20px; }
+/* "New" album art: just the cover (still round and spinning), without the record's grooves and centre hole */
 body.art-cover .grooves, body.art-cover .spindle { display: none; }
-body.art-cover .glow { border-radius: 22%; }
 .np-title-row { display: flex; align-items: center; gap: 10px; }
 .np-titles { min-width: 0; flex: 1; }
 .np-title { font-family: var(--font-display); font-size: 24px; font-weight: 800; letter-spacing: -.4px; white-space: nowrap; overflow: hidden; }

@@ -26,7 +26,7 @@
 
 ### 🎧 Listening
 - **Ad-free playback**, sign in with any method (email code, password, Google, Apple)
-- **Spinning-disc** now-playing panel with an audio visualizer, or the plain square cover if you prefer
+- **Spinning-cover** now-playing panel with an audio visualizer: a vinyl record, or just the cover art
   (Settings → Appearance → Album art)
 - **Audio quality setting**: Best available (AAC 256 kbps with Go+), Standard or Data saver
 - **16-band EQ** with presets from [squig.link](https://squig.link) and a limiter
@@ -74,7 +74,7 @@
   window, or show it pixel for pixel, never scaled
 - **Custom fonts**: any installed font or your own font file
 - **Transparency** slider for the theme's panels
-- Toggle glass panels, spinning discs, visualizer and background motion
+- Toggle glass panels, spinning cover, visualizer and background motion
 
 </td>
 </tr>

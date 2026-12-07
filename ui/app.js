@@ -1810,39 +1810,15 @@ function drawRing(cv) {
   x.strokeStyle = cachedGrad(cv, x, (x) => { const g = x.createLinearGradient(0, 0, W, W); g.addColorStop(0, TC.a); g.addColorStop(1, TC.b); return g; });
   x.lineCap = 'round'; x.lineWidth = W / 150;
   x.beginPath();
-  const square = S.set.art === 'cover';
   for (let i = 0; i < n; i++) {
-    // mirrored left/right: bar i and bar n-1-i show the same band
     const v = bands[i < n / 2 ? i : n - 1 - i];
-    const len = 4 + Math.pow(v, 1.5) * W * (square ? 0.09 : 0.11);
-    if (square) {
-      // New (square cover): bars stand straight out of the cover's edges, evenly spaced,
-      // clockwise from the top centre
-      const [px, py, nx, ny] = squarePoint((i + 0.5) / n, r0);
-      x.moveTo(c + px, c + py);
-      x.lineTo(c + px + nx * len, c + py + ny * len);
-    } else {
-      const a = (i / n) * Math.PI * 2 - Math.PI / 2;
-      const ca = Math.cos(a), sa = Math.sin(a);
-      x.moveTo(c + ca * r0, c + sa * r0);
-      x.lineTo(c + ca * (r0 + len), c + sa * (r0 + len));
-    }
+    const len = 4 + Math.pow(v, 1.5) * W * 0.11;
+    const a = (i / n) * Math.PI * 2 - Math.PI / 2;
+    const ca = Math.cos(a), sa = Math.sin(a);
+    x.moveTo(c + ca * r0, c + sa * r0);
+    x.lineTo(c + ca * (r0 + len), c + sa * (r0 + len));
   }
   x.stroke();
-}
-// Point at fraction f (0–1) of the way round a square of half-size s, starting at the top centre
-// and going clockwise, with the outward direction there: [x, y, nx, ny].
-function squarePoint(f, s) {
-  let d = f * 8 * s;
-  if (d < s) return [d, -s, 0, -1];
-  d -= s;
-  if (d < 2 * s) return [s, -s + d, 1, 0];
-  d -= 2 * s;
-  if (d < 2 * s) return [s - d, s, 0, 1];
-  d -= 2 * s;
-  if (d < 2 * s) return [-s, s - d, -1, 0];
-  d -= 2 * s;
-  return [-s + d, -s, 0, -1];
 }
 function drawBars(cv, n) {
   const x = fitCanvas(cv), W = cv.width, H = cv.height;
@@ -3391,16 +3367,12 @@ function appearanceTab(body) {
   see.oninput = () => { S.set.see = Math.round(num(see.value, 0, 90, 0)); seeLabel.textContent = S.set.see + '%'; applyAppearance(); saveSettings(); };
   const fpsSel = h('select', { class: 'field' }, ...[24, 30, 60].map((v) => h('option', { value: String(v), text: v + ' fps', selected: Number(S.set.vizFps) === v })));
   fpsSel.onchange = () => { S.set.vizFps = Number(fpsSel.value); saveSettings(); };
-  // album art style: Legacy = the spinning record, New = the plain cover
-  const spinRow = toggleRow('Spinning discs', 'Album art spins like a record while playing.', 'spin');
-  spinRow.classList.add('sub-row');
-  spinRow.hidden = S.set.art === 'cover';
+  // album art style: Legacy = a vinyl record (grooves, centre hole), New = just the cover; both round
   const artSeg = h('div', { class: 'seg' }, ...[['disc', 'Legacy'], ['cover', 'New']].map(([v, label]) => h('button', {
     text: label, class: (S.set.art === 'cover') === (v === 'cover') ? 'on' : '',
     onclick: (ev) => {
-      S.set.art = v; saveSettings(); applyAppearance(); wakeViz();
+      S.set.art = v; saveSettings(); applyAppearance();
       $$('button', artSeg).forEach((b) => b.classList.toggle('on', b === ev.currentTarget));
-      spinRow.hidden = v === 'cover';
     },
   })));
   const cmLiveRow = toggleRow('Pop up while playing', 'Show comments above the progress bar as the song reaches them. Off: they only appear when you hover their avatars.', 'cmLive', () => { if (!S.set.cmLive) hideCmPop(); });
@@ -3418,16 +3390,16 @@ function appearanceTab(body) {
     toggleRow('Glass panels', 'Frosted, translucent panels over the ambient background.', 'glass'),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Transparency' }), h('span', { text: 'Makes the theme’s panels see-through so the ambient colour shows behind them. 0% is the theme as designed. Themes with a background picture use their own Panels slider.' })), h('div', { class: 'cpair' }, see, seeLabel)),
     toggleRow('Adaptive colours', 'Tint the background with the current cover art.', 'adaptive'),
-    h('div', { class: 'row seg-row' }, h('div', { class: 'lbl' }, h('b', { text: 'Album art' }), h('span', { text: 'Legacy shows the cover as a spinning record. New shows the original square cover.' })), artSeg),
-    spinRow,
-    toggleRow('Audio visualizer', 'Spectrum ring around the album art, bar meter and bass glow.', 'viz', wakeViz),
+    h('div', { class: 'row seg-row' }, h('div', { class: 'lbl' }, h('b', { text: 'Album art' }), h('span', { text: 'Legacy shows the cover as a vinyl record, with grooves and a hole in the middle. New shows just the cover art.' })), artSeg),
+    toggleRow('Spinning cover', 'Album art spins like a record while playing.', 'spin'),
+    toggleRow('Audio visualizer', 'Spectrum ring around the disc, bar meter and bass glow.', 'viz', wakeViz),
     toggleRow('Background motion', 'Slowly drifting ambient colour blobs.', 'motion'),
     toggleRow('Blinking stars', 'Rating stars flash like a wanted level when you hover or rate. Off: they just light up.', 'starBlink'),
     toggleRow('Timed comments', 'Show SoundCloud comments as small avatars under the progress bar. Hover one to read it.', 'comments', () => { loadComments(S.current); cmLiveRow.hidden = !S.set.comments; }),
     cmLiveRow,
     h('h4', { text: 'Performance' }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Visualizer frame rate' }), h('span', { text: '30 fps uses about half the CPU of 60 fps and looks nearly identical.' })), fpsSel),
-    toggleRow('Eco mode in background', 'Pause the visualizer, spinning discs and animations while Cloudwave isn’t the focused window. Music keeps playing.', 'ecoBg', wakeViz),
+    toggleRow('Eco mode in background', 'Pause the visualizer, spinning cover and animations while Cloudwave isn’t the focused window. Music keeps playing.', 'ecoBg', wakeViz),
     h('h4', { text: 'Window' }),
     toggleRow('Keep playing in the tray when closed', 'Closing the window hides Cloudwave next to the clock and the music keeps playing. Click the icon to bring it back, or right-click it for a mini player with Exit.', 'tray', sendTray),
   );
