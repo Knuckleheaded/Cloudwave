@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
-use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2};
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ};
 
 /// Per-process CPU time (100 ns units) from the previous sample, keyed by pid and creation time
@@ -26,8 +26,8 @@ fn ft(t: &FILETIME) -> u64 {
     (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
 }
 
-/// Creation time, CPU time and working set of one process; None if it can't be opened (gone,
-/// or protected).
+/// Creation time, CPU time and private working set of one process; None if it can't be opened
+/// (gone, or protected).
 fn query(pid: u32) -> Option<Proc> {
     // SAFETY: plain Win32 calls on a handle we own and close; out-structs are zeroed and sized.
     unsafe {
@@ -41,9 +41,19 @@ fn query(pid: u32) -> Option<Proc> {
         let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
         let (mut c, mut e, mut k, mut u) = (zero, zero, zero, zero);
         let times = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0;
-        let mut m: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
-        m.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-        let ram = if GetProcessMemoryInfo(h, &mut m, m.cb) != 0 { m.WorkingSetSize as u64 } else { 0 };
+        // Private working set: memory only this process uses, as Task Manager's Memory column
+        // shows it. The plain working set also counts shared DLLs and WebView2's shared buffers
+        // once per process, which adds up to several times the real figure.
+        let mut x: PROCESS_MEMORY_COUNTERS_EX2 = std::mem::zeroed();
+        x.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+        let ram = if GetProcessMemoryInfo(h, (&mut x as *mut PROCESS_MEMORY_COUNTERS_EX2).cast::<PROCESS_MEMORY_COUNTERS>(), x.cb) != 0 && x.PrivateWorkingSetSize > 0 {
+            x.PrivateWorkingSetSize as u64
+        } else {
+            // Windows 10 before 1709 has no private working set: fall back to the plain one
+            let mut m: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+            m.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            if GetProcessMemoryInfo(h, &mut m, m.cb) != 0 { m.WorkingSetSize as u64 } else { 0 }
+        };
         CloseHandle(h);
         times.then(|| Proc { created: ft(&c), cpu: ft(&k) + ft(&u), ram })
     }
@@ -74,7 +84,11 @@ fn snapshot() -> Vec<(u32, u32)> {
 /// previous call, so the first call (or one more than 5 s after the last) reports 0.
 pub fn sample() -> Value {
     // SAFETY: no preconditions.
-    let me = unsafe { GetCurrentProcessId() };
+    sample_of(unsafe { GetCurrentProcessId() })
+}
+
+/// The same for the process tree rooted at `me`.
+fn sample_of(me: u32) -> Value {
     let list = snapshot();
     let mut kids: HashMap<u32, Vec<u32>> = HashMap::new();
     for &(pid, parent) in &list {
@@ -133,5 +147,28 @@ mod tests {
         let again = super::sample();
         let cpu = again["cpu"].as_f64().unwrap();
         assert!((0.0..=100.0).contains(&cpu));
+        // ~600 ms of one core busy in a ~1 s window: about 60% of one core, divided by the cores
+        let t = std::time::Instant::now();
+        super::sample();
+        let mut x = 0u64;
+        while t.elapsed().as_millis() < 600 {
+            x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let busy = super::sample()["cpu"].as_f64().unwrap();
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
+        let expect = 60.0 / cores;
+        assert!(busy > expect * 0.5 && busy < expect * 1.6 + 1.0, "cpu {busy}%, expected about {expect:.1}%");
+    }
+
+    /// Manual check against a running Cloudwave: CW_PID=<pid> cargo test -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn sample_of_running_app() {
+        let pid: u32 = std::env::var("CW_PID").expect("set CW_PID").parse().unwrap();
+        let first = super::sample_of(pid);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let v = super::sample_of(pid);
+        println!("first {first}\nafter 2 s {v}");
     }
 }

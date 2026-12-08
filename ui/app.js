@@ -4020,7 +4020,7 @@ function appearanceTab(body) {
     h('h4', { text: 'Performance' }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Visualizer frame rate' }), h('span', { text: '30 fps uses about half the CPU of 60 fps and looks nearly identical.' })), fpsSel),
     toggleRow('Eco mode in background', 'Pause the visualizer, spinning cover and animations while Cloudwave isn’t the focused window. Music keeps playing.', 'ecoBg', wakeViz),
-    toggleRow('Usage Overlay', 'A small bar at the bottom with Cloudwave’s CPU and memory use and the visualizer’s frame rate, updated every second. For testing.', 'usage', applyUsage),
+    toggleRow('Usage Overlay', 'A small bar at the bottom with Cloudwave’s CPU and memory use and the visualizer’s frame rate, updated every second. For testing. Memory counts Cloudwave and every WebView2 process it runs, so it reads higher than Task Manager’s Cloudwave row, which lists some of them elsewhere. FPS says idle while the visualizer rests (paused, or in the background with Eco mode).', 'usage', applyUsage),
     h('h4', { text: 'Window' }),
     toggleRow('Keep playing in the tray when closed', 'Closing the window hides Cloudwave next to the clock and the music keeps playing. Click the icon to bring it back, or right-click it for a mini player with Exit.', 'tray', sendTray),
     toggleRow('Start with Windows', 'Opens Cloudwave minimized when you sign in to Windows. You can also turn it off in Task Manager → Startup apps.', 'autostart', sendAutostart),
@@ -4319,10 +4319,13 @@ function accountTab(body) {
   $$('.acc-av', body).forEach((i) => { i.style.cssText = 'width:56px;height:56px;border-radius:50%'; });
 }
 // =============================================================================================
-// Usage Overlay (Settings → Appearance → Performance, off by default): CPU and memory of
-// Cloudwave and its WebView2 processes, the page's JS memory and the visualizer's frame rate,
-// every second. It counts the frames the app already draws rather than running its own
-// animation loop, which would itself push the page to the monitor's refresh rate.
+// Usage Overlay (Settings → Appearance → Performance, off by default), updated every second:
+//  - CPU: Cloudwave plus all its WebView2 processes, as a share of the whole PC (like Task Manager)
+//  - RAM: their private memory added up. Task Manager's "Cloudwave" row groups only some of
+//    those processes, so this reads higher than that row; it's what running Cloudwave costs.
+//  - FPS: frames the visualizer draws ("idle" while it rests: paused, or Eco mode in the
+//    background). It counts the app's own frames instead of running an animation loop, which
+//    would push the page to the monitor's refresh rate and skew the CPU figure.
 // Nothing runs while it's off.
 // =============================================================================================
 const USE = { el: null, timer: 0, frames: 0, t0: 0, busy: false };
@@ -4334,21 +4337,16 @@ function applyUsage() {
     return;
   }
   if (USE.el) return;
-  const cpu = h('b', { text: '–' }), ram = h('b', { text: '–' }), js = h('b', { text: '–' }), fps = h('b', { text: '–' });
-  const item = (label, v, tip) => h('span', { title: tip }, h('i', { text: label }), v);
-  USE.el = h('div', { id: 'usage', 'aria-hidden': 'true' },
-    item('CPU', cpu, 'Cloudwave and its WebView2 processes, as a share of the whole PC'),
-    item('RAM', ram, 'Working set of Cloudwave and its WebView2 processes'),
-    item('JS', js, 'JavaScript memory of this window'),
-    item('FPS', fps, 'Visualizer frames drawn per second (0 while paused, or in the background with Eco mode)'));
+  const cpu = h('b', { text: '–' }), ram = h('b', { text: '–' }), fps = h('b', { text: '–' });
+  const item = (label, v) => h('span', {}, h('i', { text: label }), v);
+  USE.el = h('div', { id: 'usage', 'aria-hidden': 'true' }, item('CPU', cpu), item('RAM', ram), item('FPS', fps));
   document.body.append(USE.el);
   const mb = (b) => (b >= 1073741824 ? (b / 1073741824).toFixed(2) + ' GB' : Math.round(b / 1048576) + ' MB');
   USE.frames = 0; USE.t0 = performance.now();
   USE.timer = setInterval(async () => {
-    const now = performance.now();
-    fps.textContent = String(Math.round((USE.frames * 1000) / Math.max(1, now - USE.t0)));
+    const now = performance.now(), f = Math.round((USE.frames * 1000) / Math.max(1, now - USE.t0));
+    fps.textContent = f ? String(f) : 'idle';
     USE.frames = 0; USE.t0 = now;
-    if (performance.memory) js.textContent = mb(performance.memory.usedJSHeapSize);
     if (document.hidden || USE.busy) return; // nobody's looking: skip the process scan
     USE.busy = true;
     try {
