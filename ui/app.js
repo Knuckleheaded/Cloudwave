@@ -398,7 +398,7 @@ function parseThemeFile(txt) {
 }
 const FONTS = ['Segoe UI Variable Text', 'Segoe UI', 'Bahnschrift', 'Cascadia Code', 'Consolas', 'Georgia', 'Trebuchet MS', 'Verdana', 'Candara', 'Corbel', 'Franklin Gothic Medium', 'Arial Black', 'Ink Free', 'Segoe Print', 'Comic Sans MS'];
 
-const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true, starBlink: true, see: 0, comments: true, cmLive: true, autoplay: true, tray: true, art: 'disc', sbw: 300, sbRail: false, xfade: 0, xfSmart: true };
+const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true, starBlink: true, see: 0, comments: true, cmLive: true, autoplay: true, tray: true, art: 'disc', sbw: 300, sbRail: false, xfade: 0, xfSmart: true, level: false, speed: 1, keepPitch: false, reverb: 0, rateShuffle: false, autostart: false, usage: false };
 let trayT = 0; // pending tray-state send (see the Tray section)
 // Responsive layout (see fitLayout): sizes in the UI's own pixels, i.e. after the UI scale
 const LAY = { sbMin: 240, sbMax: 420, sbDef: 300, rail: 72, npMin: 280, npMax: 360, mainMin: 520 };
@@ -1339,6 +1339,158 @@ function setGain(el, v) {
   g.gain.cancelScheduledValues(0);
   g.gain.setValueAtTime(v, FX.ctx.currentTime);
 }
+// ---- Volume leveling --------------------------------------------------------------------------
+// SoundCloud has no loudness data, so each song is measured while it plays: a K-weighted
+// (ITU-R BS.1770) tap on each player gives its loudness, and that player's leveling gain moves
+// it towards LVL_TARGET: quickly in the first seconds, then barely at all, so nothing pumps.
+// What a song measured is remembered on this PC, so the next time it starts at the right level.
+const LVL = { decks: new Map(), timer: 0, buf: null, cache: null, prior: -9 };
+const LVL_TARGET = -14, LVL_CUT = -12, LVL_BOOST = 6; // LUFS; the most it turns a song down / up (dB)
+const LVL_GATE = -45; // blocks quieter than this (silence, fade-outs) don't count
+const LVL_KEEP = 2000;
+const dbGain = (db) => Math.pow(10, db / 20);
+function lvlCache() {
+  if (!LVL.cache) {
+    const o = store.get('cw.loud', {});
+    LVL.cache = new Map(Object.entries(o && typeof o === 'object' ? o : {}).filter(([k, v]) => /^\d{1,20}$/.test(k) && typeof v === 'number' && v > -60 && v < 3));
+    const v = [...LVL.cache.values()].sort((a, b) => a - b);
+    if (v.length >= 5) LVL.prior = v[v.length >> 1]; // a typical song, until this one is measured
+  }
+  return LVL.cache;
+}
+const lvlSave = debounce(() => {
+  const c = lvlCache();
+  while (c.size > LVL_KEEP) c.delete(c.keys().next().value);
+  store.set('cw.loud', Object.fromEntries([...c].map(([k, v]) => [k, Math.round(v * 10) / 10])));
+}, 5000);
+function lvlDeck(C, el, src, lv) {
+  // K-weighting: a +4 dB shelf above ~1.7 kHz and a high-pass at 38 Hz
+  const k1 = C.createBiquadFilter(); k1.type = 'highshelf'; k1.frequency.value = 1681; k1.gain.value = 4;
+  const k2 = C.createBiquadFilter(); k2.type = 'highpass'; k2.frequency.value = 38; k2.Q.value = -6;
+  const an = C.createAnalyser(); an.fftSize = 4096;
+  const mute = C.createGain(); mute.gain.value = 0; // analysers only run when connected onwards
+  k1.connect(k2); k2.connect(an); an.connect(mute); mute.connect(C.destination);
+  LVL.decks.set(el, { src, lv, k1, an, id: '', sum: 0, n: 0, tapped: false });
+}
+// A new song on this player: start it at its remembered level (or a typical one).
+function lvlStart(el, t) {
+  const d = LVL.decks.get(el);
+  if (!d) return;
+  lvlKeep(d);
+  d.id = t && t.id ? String(t.id) : ''; d.sum = 0; d.n = 0;
+  if (!S.set.level) return;
+  const known = d.id ? lvlCache().get(d.id) : undefined;
+  const db = clamp(LVL_TARGET - (known !== undefined ? known : LVL.prior), LVL_CUT, LVL_BOOST);
+  d.lv.gain.cancelScheduledValues(0);
+  d.lv.gain.setValueAtTime(dbGain(db), FX.ctx.currentTime);
+}
+// Remember what a song measured once there's enough of it (5 s of music).
+function lvlKeep(d) {
+  if (!d.id || d.n < 50) return;
+  const L = 10 * Math.log10(d.sum / d.n) - 0.691 + 3.01; // analysers mix to mono; BS.1770 sums channels
+  const c = lvlCache();
+  c.delete(d.id); c.set(d.id, L); // newest last, so the oldest go first when trimming
+  lvlSave();
+}
+function lvlTick() {
+  if (!FX.ctx || FX.ctx.state !== 'running') return;
+  for (const [el, d] of LVL.decks) {
+    // the volume slider acts on the player itself, before this tap: measure the song, not the slider
+    const vol = el.muted ? 0 : el.volume;
+    if (el.paused || !d.id || !(vol > 0.01)) continue;
+    if (!LVL.buf || LVL.buf.length !== d.an.fftSize) LVL.buf = new Float32Array(d.an.fftSize);
+    d.an.getFloatTimeDomainData(LVL.buf);
+    let ms = 0;
+    for (let i = 0; i < LVL.buf.length; i++) ms += LVL.buf[i] * LVL.buf[i];
+    ms /= LVL.buf.length * vol * vol;
+    if (!(ms > 0) || 10 * Math.log10(ms) - 0.691 + 3.01 < LVL_GATE) continue;
+    d.sum += ms; d.n++;
+    if (d.n < 10) continue; // ~1 s before the first move
+    const L = 10 * Math.log10(d.sum / d.n) - 0.691 + 3.01;
+    const db = clamp(LVL_TARGET - L, LVL_CUT, LVL_BOOST);
+    d.lv.gain.setTargetAtTime(dbGain(db), FX.ctx.currentTime, d.n < 80 ? 0.8 : 4);
+    if (d.n % 300 === 0) lvlKeep(d); // every ~30 s of music
+  }
+}
+// Turns the measuring on or off to match the setting (and resets the levels when off).
+function lvlApply() {
+  if (!FX.ctx) return;
+  const on = !!S.set.level;
+  for (const [el, d] of LVL.decks) {
+    if (on && !d.tapped) { d.src.connect(d.k1); d.tapped = true; }
+    if (!on && d.tapped) { try { d.src.disconnect(d.k1); } catch { /* not connected */ } d.tapped = false; }
+    if (!on) { d.lv.gain.cancelScheduledValues(0); d.lv.gain.setValueAtTime(1, FX.ctx.currentTime); }
+    else if (d.id && d.n === 0) { const id = d.id; d.id = ''; lvlStart(el, { id }); }
+  }
+  clearInterval(LVL.timer); LVL.timer = 0;
+  if (on) LVL.timer = setInterval(lvlTick, 100);
+  else for (const d of LVL.decks.values()) lvlKeep(d);
+  rebuildChain(); // boosting needs the clipping limiter
+}
+
+// ---- Speed and reverb -------------------------------------------------------------------------
+// Speed changes the players' rate; with Keep pitch off, the pitch moves with it (the classic
+// "slowed" and "sped up" sound). Reverb is a convolver with a generated room tail, mixed in after
+// the EQ; it's only in the chain while it's above 0, so it costs nothing when off.
+const SPEED_MIN = 0.5, SPEED_MAX = 1.5;
+const speedNow = () => Math.round(num(S.set.speed, SPEED_MIN, SPEED_MAX, 1) * 100) / 100;
+const reverbNow = () => Math.round(num(S.set.reverb, 0, 1, 0) * 100) / 100;
+const FX_PRESETS = [['Normal', 1, false, 0], ['Slowed + reverb', 0.85, false, 0.4], ['Sped up', 1.25, false, 0]];
+function applySpeed() {
+  const r = speedNow();
+  for (const el of [audio, spare]) {
+    el.defaultPlaybackRate = r; // survives loading the next song
+    el.playbackRate = r;
+    el.preservesPitch = !!S.set.keepPitch;
+  }
+  paintFxBadge();
+}
+function paintFxBadge() {
+  const r = speedNow(), rv = reverbNow(), b = $('#pl-fx');
+  if (!b) return;
+  const parts = [];
+  if (r !== 1) parts.push(r + '×');
+  if (rv > 0) parts.push('reverb');
+  b.textContent = parts.join(' · ');
+  b.hidden = !parts.length;
+  b.title = parts.length ? 'Speed and reverb are on (Settings → Audio & EQ)' : '';
+}
+// A stereo room tail: decaying noise, slightly different per side so it sounds wide.
+function reverbIR(C) {
+  const len = Math.floor(C.sampleRate * 2.6), ir = C.createBuffer(2, len, C.sampleRate);
+  for (let ch = 0; ch < 2; ch++) {
+    const d = ir.getChannelData(ch);
+    for (let i = 0; i < len; i++) { const t = i / C.sampleRate; d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.2) * (t < 0.012 ? t / 0.012 : 1); }
+  }
+  return ir;
+}
+// Adds the reverb after `last` in the chain; returns the new end of the chain.
+function reverbStage(C, last) {
+  const rv = reverbNow();
+  if (!(rv > 0)) return last;
+  if (!FX.rv) {
+    FX.rv = { conv: C.createConvolver(), wet: C.createGain(), dry: C.createGain(), sum: C.createGain() };
+    FX.rv.conv.buffer = reverbIR(C);
+    FX.rv.conv.connect(FX.rv.wet); FX.rv.wet.connect(FX.rv.sum); FX.rv.dry.connect(FX.rv.sum);
+  }
+  const r = FX.rv;
+  last.connect(r.dry); last.connect(r.conv);
+  r.wet.gain.value = rv * 0.7;
+  r.dry.gain.value = 1 - rv * 0.25; // keep the overall level about the same
+  return r.sum;
+}
+function applyReverb() {
+  if (!FX.ctx) return paintFxBadge();
+  const on = reverbNow() > 0;
+  if (on !== !!FX.rvOn) rebuildChain(); // in or out of the chain
+  else if (on && FX.rv) {
+    const t = FX.ctx.currentTime, rv = reverbNow();
+    FX.rv.wet.gain.setTargetAtTime(rv * 0.7, t, 0.05);
+    FX.rv.dry.gain.setTargetAtTime(1 - rv * 0.25, t, 0.05);
+  }
+  paintFxBadge();
+}
+
 function ensureGraph() {
   if (FX.ctx) { if (FX.ctx.state === 'suspended') FX.ctx.resume().catch(() => {}); return; }
   try {
@@ -1347,10 +1499,11 @@ function ensureGraph() {
     FX.pre = C.createGain();
     const decks = new Map();
     for (const el of [audio, spare]) {
-      const g = C.createGain();
-      C.createMediaElementSource(el).connect(g);
-      g.connect(FX.pre);
+      // player → its volume leveling → its crossfade gain → the shared chain
+      const src = C.createMediaElementSource(el), lv = C.createGain(), g = C.createGain();
+      src.connect(lv); lv.connect(g); g.connect(FX.pre);
       decks.set(el, g);
+      lvlDeck(C, el, src, lv);
     }
     decks.get(spare).gain.value = 0; // the spare player stays silent until a crossfade
     FX.decks = decks;
@@ -1362,6 +1515,7 @@ function ensureGraph() {
     FX.gf = GEQ_F.map((f) => { const b = C.createBiquadFilter(); b.type = 'peaking'; b.frequency.value = f; b.Q.value = GEQ_Q; b.gain.value = 0; return b; });
     FX.an.connect(C.destination);
     rebuildChain();
+    lvlApply();
   } catch (e) { console.warn('audio graph unavailable', e); }
 }
 function coeffs(st, fs) {
@@ -1414,6 +1568,7 @@ function rebuildChain() {
   if (!C) return;
   const dis = (n) => { try { n.disconnect(); } catch { /* not connected */ } };
   dis(FX.pre); FX.gf.forEach(dis); FX.pnodes.forEach(dis); dis(FX.lim);
+  if (FX.rv) { dis(FX.rv.sum); dis(FX.rv.dry); } // the convolver → wet → sum wiring stays
   FX.pnodes = [];
   let nodes = [];
   if (S.eq.enabled) {
@@ -1423,15 +1578,18 @@ function rebuildChain() {
   }
   let last = FX.pre;
   for (const n of nodes) { last.connect(n); last = n; }
+  last = reverbStage(C, last);
+  FX.rvOn = last !== (nodes.length ? nodes[nodes.length - 1] : FX.pre);
   if (needLimiter()) { last.connect(FX.lim); last = FX.lim; }
   last.connect(FX.an);
   FX.sig = chainSig();
   applyPreamp();
 }
 // The limiter only matters when the EQ can push the signal above its original level.
-function needLimiter() { return !!S.eq.limiter && S.eq.enabled && (S.eq.preamp + curvePeak()) > 0.05; }
+// Volume leveling can turn quiet songs up and reverb adds to the level, so they always get one.
+function needLimiter() { return !!S.eq.limiter && (!!S.set.level || reverbNow() > 0 || (S.eq.enabled && (S.eq.preamp + curvePeak()) > 0.05)); }
 function chainSig() {
-  if (!S.eq.enabled) return 'off';
+  if (!S.eq.enabled) return needLimiter() ? 'off|L' : 'off';
   const g = S.eq.mode === 'graphic' ? S.eq.gains.map((v) => (Math.abs(v) >= 0.05 ? 1 : 0)).join('') : 'p';
   return `${S.eq.mode}|${g}|${needLimiter() ? 'L' : ''}`;
 }
@@ -1545,6 +1703,7 @@ async function loadTrack(t, autoplay = true, startAt = 0) {
   audio.removeAttribute('src');
   audio.load();
   setGain(audio, 1);
+  lvlStart(audio, t);
   updateNowPlaying();
   setLoading(true);
   try {
@@ -1594,7 +1753,16 @@ function playFrom(tracks, i, ctx) {
   $('#np-ctx').textContent = q.name || 'Your queue';
   playPos(q.pos);
 }
-function shuffled(a) { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = (Math.random() * (i + 1)) | 0; [a[i], a[j]] = [a[j], a[i]]; } return a; }
+// `a` holds positions in the queue's song list. With "Shuffle favors your ratings", higher-rated
+// songs tend to come up sooner (a weighted random order; every song still plays once per pass).
+const RATE_W = [1.5, 0.3, 0.6, 1.5, 2.5, 4]; // unrated (like 3★), then 1★ … 5★
+function shuffled(a) {
+  if (S.set.rateShuffle) {
+    const ts = S.queue.tracks;
+    return a.map((k) => [k, Math.pow(Math.random(), 1 / RATE_W[ratingOf(ts[k])])]).sort((x, y) => y[1] - x[1]).map((x) => x[0]);
+  }
+  a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = (Math.random() * (i + 1)) | 0; [a[i], a[j]] = [a[j], a[i]]; } return a;
+}
 function playPos(pos) {
   const q = S.queue;
   if (pos < 0 || pos >= q.order.length) return;
@@ -1808,6 +1976,7 @@ function xfPrepare(t) {
   const p = XF.prep = { t, el, gen, ready: false, failed: false, hls: null, tc: null, live: 0 };
   const alive = () => XF.gen === gen;
   setGain(el, 0);
+  lvlStart(el, t);
   el.volume = audio.volume;
   (async () => {
     // a silent intro is only skipped with Crossfade on (the setting lives with it)
@@ -1919,7 +2088,8 @@ function xfTick() {
   if (!XF.prep || XF.prep.t !== n.t) xfPrepare(n.t);
   else if (!XF.prep.ready) return;
   else if (!X) gapArm(now);
-  else if (now >= end - X) xfStart(n, Math.max(1, Math.min(X, end - now)));
+  // the song's seconds pass faster or slower than real ones when Speed isn't 1×
+  else if (now >= end - X) xfStart(n, Math.max(1, Math.min(X, end - now)) / (audio.playbackRate || 1));
 }
 onAudio('timeupdate', xfTick);
 onAudio('pause', () => { gapCancel(); xfEndTail(); });
@@ -1975,6 +2145,8 @@ for (const ev of ['playing', 'pause', 'seeked']) onAudio(ev, discordUpdate);
 // Sent with the tray off too: the window title and the taskbar's Play/Pause button follow it.
 const trayOn = () => S.set.tray !== false;
 function sendTray() { sendIpc('tray:' + (trayOn() ? '1' : '0')); trayState(); }
+// Start with Windows: the app shell adds or removes Cloudwave in Windows' list of startup apps
+function sendAutostart() { sendIpc('autostart:' + (S.set.autostart ? '1' : '0')); }
 function trayState() { clearTimeout(trayT); trayT = setTimeout(sendTrayState, 120); }
 function sendTrayState() {
   const t = S.current, cs = getComputedStyle(document.documentElement), v = (n) => cs.getPropertyValue(n).trim();
@@ -2142,6 +2314,7 @@ function vizLoop(now) {
   lastDraw = now;
   scheduleViz();
   vizDirty = true;
+  USE.frames++;
   if (!freq || freq.length !== FX.an.frequencyBinCount) freq = new Uint8Array(FX.an.frequencyBinCount);
   if (audio.paused) { decay--; for (let i = 0; i < freq.length; i++) freq[i] = (freq[i] * 0.8) | 0; }
   else FX.an.getByteFrequencyData(freq);
@@ -2463,9 +2636,11 @@ async function submitComment() {
 // Local stats: time in the app, listening time, most played songs and artists. Counted here
 // and saved to %APPDATA%\Cloudwave\stats-<account>.json; never sent anywhere.
 // =============================================================================================
-const STATS = { d: null, dirty: false, appT: 0, lt: 0, cur: null, saving: null };
+const STATS = { d: null, dirty: false, appT: 0, lt: 0, cur: null, saving: null, ready: Promise.resolve() };
 const STATS_MAX_TRACKS = 3000, STATS_MAX_ARTISTS = 1500, STATS_MAX_DAYS = 400;
-const statsBlank = () => ({ v: 1, since: Date.now(), appMs: 0, listenMs: 0, plays: 0, days: {}, tracks: {}, artists: {} });
+// Per calendar year (for Wrapped): [plays, ms] per song and artist; this year and last are kept.
+const STATS_YEARS = 2, STATS_YEAR_TRACKS = 1500, STATS_YEAR_ARTISTS = 800;
+const statsBlank = () => ({ v: 1, since: Date.now(), appMs: 0, listenMs: 0, plays: 0, days: {}, tracks: {}, artists: {}, years: {} });
 const dayKey = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 // Whatever is in the file is checked field by field; anything odd is dropped, not trusted.
 function sanitizeStats(x) {
@@ -2479,6 +2654,14 @@ function sanitizeStats(x) {
   if (x.days && typeof x.days === 'object') for (const [k, v] of Object.entries(x.days)) if (/^\d{4}-\d{2}-\d{2}$/.test(k)) o.days[k] = n(v);
   if (x.tracks && typeof x.tracks === 'object') for (const [k, v] of Object.entries(x.tracks)) if (id(k) && v && typeof v === 'object') o.tracks[k] = { n: n(v.n), ms: n(v.ms), t: s(v.t, 200), a: s(v.a, 100), u: id(String(v.u)) ? String(v.u) : '', art: s(v.art, 400) };
   if (x.artists && typeof x.artists === 'object') for (const [k, v] of Object.entries(x.artists)) if (id(k) && v && typeof v === 'object') o.artists[k] = { n: n(v.n), ms: n(v.ms), name: s(v.name, 100), av: s(v.av, 400) };
+  const pairs = (src) => {
+    const m = {};
+    if (src && typeof src === 'object') for (const [k, p] of Object.entries(src)) if (id(k) && Array.isArray(p)) m[k] = [n(p[0]), n(p[1])];
+    return m;
+  };
+  if (x.years && typeof x.years === 'object') for (const [y, v] of Object.entries(x.years)) {
+    if (/^\d{4}$/.test(y) && v && typeof v === 'object') o.years[y] = { from: n(v.from), ms: n(v.ms), plays: n(v.plays), tracks: pairs(v.tracks), artists: pairs(v.artists) };
+  }
   return o;
 }
 async function loadStats() {
@@ -2488,11 +2671,14 @@ async function loadStats() {
 }
 // Keeps the file small: the most-listened entries and the last 400 days.
 function pruneStats(d) {
-  const trim = (obj, max) => { const k = Object.keys(obj); if (k.length <= max) return; k.sort((a, b) => obj[b].ms - obj[a].ms).slice(max).forEach((x) => delete obj[x]); };
+  const trim = (obj, max, ms = (v) => v.ms) => { const k = Object.keys(obj); if (k.length <= max) return; k.sort((a, b) => ms(obj[b]) - ms(obj[a])).slice(max).forEach((x) => delete obj[x]); };
   trim(d.tracks, STATS_MAX_TRACKS);
   trim(d.artists, STATS_MAX_ARTISTS);
   const days = Object.keys(d.days).sort();
   days.slice(0, Math.max(0, days.length - STATS_MAX_DAYS)).forEach((k) => delete d.days[k]);
+  const years = Object.keys(d.years).sort();
+  years.slice(0, Math.max(0, years.length - STATS_YEARS)).forEach((y) => delete d.years[y]);
+  for (const y of Object.values(d.years)) { trim(y.tracks, STATS_YEAR_TRACKS, (p) => p[1]); trim(y.artists, STATS_YEAR_ARTISTS, (p) => p[1]); }
 }
 function statsAppTick() {
   const now = performance.now(), dt = now - STATS.appT;
@@ -2519,11 +2705,14 @@ function statsListen() {
     ar.av = typeof t.user.avatar_url === 'string' ? t.user.avatar_url.slice(0, 400) : '';
   }
   d.listenMs += dt;
-  const day = dayKey();
+  const today = new Date(), day = dayKey(today), Y = String(today.getFullYear());
   d.days[day] = (d.days[day] || 0) + dt;
+  const yr = d.years[Y] || (d.years[Y] = { from: Date.now(), ms: 0, plays: 0, tracks: {}, artists: {} });
+  const yt = yr.tracks[key] || (yr.tracks[key] = [0, 0]), ya = uid ? yr.artists[uid] || (yr.artists[uid] = [0, 0]) : null;
+  yr.ms += dt; yt[1] += dt; if (ya) ya[1] += dt;
   STATS.cur.ms += dt;
   const need = Math.min(30000, (tDur(t) || 60000) / 2);
-  if (!STATS.cur.counted && STATS.cur.ms >= need) { STATS.cur.counted = true; tr.n++; d.plays++; if (ar) ar.n++; }
+  if (!STATS.cur.counted && STATS.cur.ms >= need) { STATS.cur.counted = true; tr.n++; d.plays++; if (ar) ar.n++; yr.plays++; yt[0]++; if (ya) ya[0]++; }
   STATS.dirty = true;
 }
 onAudio('timeupdate', statsListen);
@@ -2865,6 +3054,7 @@ const VIEWS = {
     tiles.append(tile(likedArt(), 'Liked Songs', () => go({ v: 'liked' }), () => go({ v: 'liked' }, true)));
     for (const n of [TOP, 5, 4, 3, 2, 1]) if (ratedIds(n).length) tiles.append(tile(ratedArt(n), ratedName(n), () => go({ v: 'rated', n }), () => go({ v: 'rated', n }, true)));
     S.playlists.slice(0, 6).forEach((p) => tiles.append(tile(imgEl(artUrl(p.artwork_url || p.calculated_artwork_url, 'large'), 'sb-art'), p.title || 'Playlist', () => go({ v: 'playlist', id: plKey(p) }), () => go({ v: 'playlist', id: plKey(p) }, true))));
+    STATS.ready.then(() => { const c = alive(tok) && wrapCard(); if (c) tiles.after(c); });
 
     // Discover shelves, in SoundCloud's order. Each slot fills in independently; empty or
     // failed shelves simply disappear.
@@ -2875,7 +3065,8 @@ const VIEWS = {
 
     api('/me/play-history/tracks?limit=30').then((d) => {
       const ts = uniqueItems(((d && d.collection) || []).map((x) => x.track).filter(isTrack));
-      fill(sRecent, ts.length ? shelf('Recently Played', ts, (t) => trackCard(t, ts, ctxHome('Recently Played'))) : null);
+      // your history isn't a playlist: play just that song, and Autoplay carries on with similar ones
+      fill(sRecent, ts.length ? shelf('Recently Played', ts, (t) => trackCard(t, [t], ctxHome('Recently Played'))) : null);
     }).catch(() => fill(sRecent, null));
 
     // "More of what you like", "Mixed for <you>", "Discover with Stations", charts, … —
@@ -3201,6 +3392,9 @@ const VIEWS = {
     el.append(heroEl({ artNode: h('div', { class: 'hero-art liked-art' }, ic('queue')), type: 'Queue', title: 'Play queue', sub: q.name ? `Playing from ${q.name} · ${tracks.length} songs` : 'Nothing queued' }));
     // playing from this list keeps the current queue (and its order) intact
     const base = q.pos;
+    // the songs listed here (this one and what's next), once each, up to SoundCloud's 500
+    const keep = uniqueItems(tracks.filter((t) => t && isTrack(t))).slice(0, 500);
+    if (keep.length && S.me) el.append(h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: () => newPlaylistDialog(keep, true) }, ic('plus'), 'Save as playlist')));
     el.append(trackList(tracks, ctx, null, {}, (i) => playPos(base + i)));
   },
 };
@@ -3655,14 +3849,38 @@ function audioTab(body) {
     if (!S.set.xfade) xfDrop();
     saveSettings();
   };
+  // Speed 0.5×–1.5× and reverb 0–100%, plus one-click presets
+  const spText = (v) => Math.round(v * 100) / 100 + '×';
+  const sp = h('input', { type: 'range', min: String(SPEED_MIN * 100), max: String(SPEED_MAX * 100), step: '5', value: String(Math.round(speedNow() * 100)), class: 'range', 'aria-label': 'Speed' });
+  const spLabel = h('span', { class: 'rlabel', text: spText(speedNow()) });
+  const rvText = (v) => (v > 0 ? Math.round(v * 100) + '%' : 'Off');
+  const rv = h('input', { type: 'range', min: '0', max: '100', step: '5', value: String(Math.round(reverbNow() * 100)), class: 'range', 'aria-label': 'Reverb' });
+  const rvLabel = h('span', { class: 'rlabel', text: rvText(reverbNow()) });
+  const pitchRow = toggleRow('Keep pitch', 'Off: the pitch moves with the speed, like “slowed” and “sped up” edits. On: only the tempo changes.', 'keepPitch', applySpeed);
+  sp.oninput = () => { S.set.speed = Math.round(num(sp.value, 50, 150, 100)) / 100; spLabel.textContent = spText(speedNow()); applySpeed(); saveSettings(); };
+  rv.oninput = () => { S.set.reverb = Math.round(num(rv.value, 0, 100, 0)) / 100; rvLabel.textContent = rvText(reverbNow()); applyReverb(); saveSettings(); };
+  const fxPresets = h('div', { class: 'eq-top' }, ...FX_PRESETS.map(([name, speed, keep, reverb]) => h('button', { class: 'btn small', onclick: () => {
+    Object.assign(S.set, { speed, keepPitch: keep, reverb });
+    sp.value = String(Math.round(speed * 100)); spLabel.textContent = spText(speed);
+    rv.value = String(Math.round(reverb * 100)); rvLabel.textContent = rvText(reverb);
+    $('.switch', pitchRow).classList.toggle('on', keep);
+    applySpeed(); applyReverb(); saveSettings();
+  } }, name)));
   body.append(
     h('h3', { text: 'Audio quality' }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Stream quality' }), qHelp), qSel),
     h('p', { class: 'help', text: (nowQ ? `Now playing: ${nowQ}. ` : '') + 'SoundCloud only offers the 256 kbps stream to Go+ subscribers; without Go+, Best available plays the best stream you get.' }),
     h('h3', { text: 'Playback' }),
     toggleRow('Autoplay', 'When your queue or playlist ends, keep playing similar songs, like SoundCloud’s autoplay station. Repeat all still loops instead.', 'autoplay', () => { if (S.set.autoplay) autoplayPrefetch(); else autoplayDrop(); }),
+    toggleRow('Shuffle favors your ratings', 'With shuffle on, songs you rated higher come up sooner and 1–2★ songs later. Unrated songs count like 3★. Every song still plays.', 'rateShuffle', () => { if (S.set.shuffle) setShuffle(true); }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Crossfade' }), h('span', { text: 'Blend each song into the next: the next one fades in while this one fades out. When it\'s off, the next song starts the instant this one ends, with no gap. Skipping a song or picking one yourself always switches straight away.' })), h('div', { class: 'cpair' }, xf, xfLabel)),
     smartRow,
+    toggleRow('Volume leveling', 'Evens out how loud songs are, so a quiet upload and a loud one play at about the same volume. Each song is measured as it plays and remembered for next time. Uses the clipping protection below.', 'level', lvlApply),
+    h('h3', { text: 'Speed and reverb' }),
+    fxPresets,
+    h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Speed' }), h('span', { text: 'Play songs slower or faster, from 0.5× to 1.5×.' })), h('div', { class: 'cpair' }, sp, spLabel)),
+    pitchRow,
+    h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Reverb' }), h('span', { text: 'Adds a room around the music. Try about 40% with 0.85× for the classic slowed + reverb sound.' })), h('div', { class: 'cpair' }, rv, rvLabel)),
     h('h3', { text: 'Equalizer' }),
     h('p', { class: 'help', text: '16-band graphic EQ or up to 16 parametric filters, processed in real time. Double-click a slider to reset it; scroll to nudge by 0.5 dB.' }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Enable equalizer' }), h('span', { text: 'Bypass to hear the original stream.' })), sw(e.enabled, (v) => { e.enabled = v; eqChanged(true); })),
@@ -3802,8 +4020,10 @@ function appearanceTab(body) {
     h('h4', { text: 'Performance' }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Visualizer frame rate' }), h('span', { text: '30 fps uses about half the CPU of 60 fps and looks nearly identical.' })), fpsSel),
     toggleRow('Eco mode in background', 'Pause the visualizer, spinning cover and animations while Cloudwave isn’t the focused window. Music keeps playing.', 'ecoBg', wakeViz),
+    toggleRow('Usage Overlay', 'A small bar at the bottom with Cloudwave’s CPU and memory use and the visualizer’s frame rate, updated every second. For testing.', 'usage', applyUsage),
     h('h4', { text: 'Window' }),
     toggleRow('Keep playing in the tray when closed', 'Closing the window hides Cloudwave next to the clock and the music keeps playing. Click the icon to bring it back, or right-click it for a mini player with Exit.', 'tray', sendTray),
+    toggleRow('Start with Windows', 'Opens Cloudwave minimized when you sign in to Windows. You can also turn it off in Task Manager → Startup apps.', 'autostart', sendAutostart),
   );
 }
 function rerenderAppearance(body) {
@@ -4098,6 +4318,339 @@ function accountTab(body) {
   );
   $$('.acc-av', body).forEach((i) => { i.style.cssText = 'width:56px;height:56px;border-radius:50%'; });
 }
+// =============================================================================================
+// Usage Overlay (Settings → Appearance → Performance, off by default): CPU and memory of
+// Cloudwave and its WebView2 processes, the page's JS memory and the visualizer's frame rate,
+// every second. It counts the frames the app already draws rather than running its own
+// animation loop, which would itself push the page to the monitor's refresh rate.
+// Nothing runs while it's off.
+// =============================================================================================
+const USE = { el: null, timer: 0, frames: 0, t0: 0, busy: false };
+function applyUsage() {
+  if (!S.set.usage) {
+    clearInterval(USE.timer);
+    if (USE.el) USE.el.remove();
+    USE.el = null; USE.timer = 0;
+    return;
+  }
+  if (USE.el) return;
+  const cpu = h('b', { text: '–' }), ram = h('b', { text: '–' }), js = h('b', { text: '–' }), fps = h('b', { text: '–' });
+  const item = (label, v, tip) => h('span', { title: tip }, h('i', { text: label }), v);
+  USE.el = h('div', { id: 'usage', 'aria-hidden': 'true' },
+    item('CPU', cpu, 'Cloudwave and its WebView2 processes, as a share of the whole PC'),
+    item('RAM', ram, 'Working set of Cloudwave and its WebView2 processes'),
+    item('JS', js, 'JavaScript memory of this window'),
+    item('FPS', fps, 'Visualizer frames drawn per second (0 while paused, or in the background with Eco mode)'));
+  document.body.append(USE.el);
+  const mb = (b) => (b >= 1073741824 ? (b / 1073741824).toFixed(2) + ' GB' : Math.round(b / 1048576) + ' MB');
+  USE.frames = 0; USE.t0 = performance.now();
+  USE.timer = setInterval(async () => {
+    const now = performance.now();
+    fps.textContent = String(Math.round((USE.frames * 1000) / Math.max(1, now - USE.t0)));
+    USE.frames = 0; USE.t0 = now;
+    if (performance.memory) js.textContent = mb(performance.memory.usedJSHeapSize);
+    if (document.hidden || USE.busy) return; // nobody's looking: skip the process scan
+    USE.busy = true;
+    try {
+      const u = await getJSON('/usage');
+      if (USE.el) { cpu.textContent = (Number(u.cpu) || 0).toFixed(1) + '%'; ram.textContent = mb(Number(u.ram) || 0); }
+    } catch { cpu.textContent = ram.textContent = '–'; }
+    USE.busy = false;
+  }, 1000);
+}
+// =============================================================================================
+// Wrapped: your year on Cloudwave, made from the local stats (nothing is sent anywhere) and
+// coloured by the current theme. A Home card offers it in December and early January; Settings
+// → Account opens it any time.
+// =============================================================================================
+const WRAP_MIN_MS = 10 * 60000; // under 10 minutes of listening isn't a year worth wrapping
+const WRAP_DAY_MS = 60000;      // a day counts as "listened" after a minute of music
+const WR = { el: null, close: null };
+// Last year's in January (if there is one), otherwise this year's.
+function wrapYear() {
+  const now = new Date(), y = now.getFullYear();
+  if (now.getMonth() === 0) { const w = wrapData(y - 1); if (w && w.ms >= WRAP_MIN_MS) return y - 1; }
+  return y;
+}
+// One calendar year. Songs and artists come from that year's own counts; for the year the stats
+// were started in, they're the all-time counts minus every later year (per-year counts began in
+// 1.5.9, and stats started earlier than that have no other record of which year a play was in).
+function wrapData(Y) {
+  const d = STATS.d;
+  if (!d) return null;
+  const startY = new Date(d.since).getFullYear();
+  if (!(startY <= Y)) return null;
+  let ms, plays, from, tr, ar;
+  if (startY === Y) {
+    ms = d.listenMs; plays = d.plays; from = d.since;
+    tr = {}; for (const [k, v] of Object.entries(d.tracks)) tr[k] = [v.n, v.ms];
+    ar = {}; for (const [k, v] of Object.entries(d.artists)) ar[k] = [v.n, v.ms];
+    for (const [y, b] of Object.entries(d.years)) {
+      if (Number(y) <= Y) continue;
+      ms -= b.ms; plays -= b.plays;
+      for (const [k, p] of Object.entries(b.tracks)) if (tr[k]) { tr[k][0] -= p[0]; tr[k][1] -= p[1]; }
+      for (const [k, p] of Object.entries(b.artists)) if (ar[k]) { ar[k][0] -= p[0]; ar[k][1] -= p[1]; }
+    }
+  } else {
+    const b = d.years[String(Y)];
+    if (!b) return null;
+    ms = b.ms; plays = b.plays; from = b.from; tr = b.tracks; ar = b.artists;
+  }
+  const songs = Object.entries(tr).filter(([k, p]) => p[0] > 0 && d.tracks[k])
+    .sort((a, b) => b[1][0] - a[1][0] || b[1][1] - a[1][1]).slice(0, 5)
+    .map(([k, p]) => ({ id: k, n: p[0], ms: p[1], t: d.tracks[k].t, a: d.tracks[k].a, art: d.tracks[k].art }));
+  const artists = Object.entries(ar).filter(([k, p]) => p[1] >= 60000 && d.artists[k])
+    .sort((a, b) => b[1][1] - a[1][1]).slice(0, 5)
+    .map(([k, p]) => ({ id: k, n: p[0], ms: p[1], name: d.artists[k].name, av: d.artists[k].av }));
+  // every day of the year: ms listened, or -1 for days still to come
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const cal = [];
+  let listened = 0, run = 0, streak = 0, top = null;
+  for (let i = 0; i < 366; i++) {
+    const day = new Date(Y, 0, 1 + i);
+    if (day.getFullYear() !== Y) break;
+    const v = day > today ? -1 : d.days[dayKey(day)] || 0;
+    cal.push(v);
+    if (v >= WRAP_DAY_MS) { listened++; streak = Math.max(streak, ++run); if (!top || v > top.ms) top = { day, ms: v }; } else if (v >= 0) run = 0;
+  }
+  return {
+    year: Y, ms: Math.max(0, ms), plays: Math.max(0, Math.round(plays)), from, songs, artists, cal, listened, streak, top,
+    offset: new Date(Y, 0, 1).getDay(),
+    songCount: Object.values(tr).filter((p) => p[0] > 0).length,
+    artistCount: Object.values(ar).filter((p) => p[0] > 0).length,
+  };
+}
+const plural = (n, one, many = one + 's') => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+// Home: "Your 2026 Wrapped is here" in December and the first half of January, until hidden.
+function wrapCard() {
+  const now = new Date();
+  if (!(now.getMonth() === 11 || (now.getMonth() === 0 && now.getDate() <= 15))) return null;
+  const Y = wrapYear(), w = wrapData(Y);
+  if (!w || w.ms < WRAP_MIN_MS || store.get('cw.wrapHide', 0) === Y) return null;
+  const card = h('div', { class: 'wrap-card' },
+    h('span', { class: 'wrap-card-ic' }, ic('sparkle')),
+    h('div', { class: 'wrap-card-txt' }, h('b', { text: `Your ${Y} Wrapped is here` }), h('span', { text: 'Your top songs, top artist and listening year, all in one place.' })),
+    h('button', { class: 'btn', onclick: () => openWrapped(Y) }, 'Open Wrapped'),
+    h('button', { class: 'round ghost', title: 'Hide until next year', 'aria-label': 'Hide until next year', onclick: () => { store.set('cw.wrapHide', Y); card.remove(); } }, ic('x')));
+  return card;
+}
+function openWrapped(Y = wrapYear()) {
+  if (WR.close) WR.close();
+  const w = wrapData(Y), slides = [], cleanup = [];
+  const slide = (cls, ...kids) => { const s = h('section', { class: 'wr-slide' + (cls ? ' ' + cls : '') }, ...kids); slides.push(s); return s; };
+  const k = (t) => h('p', { class: 'wr-k', text: t });
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let onShow = [];
+  if (!w || w.ms < WRAP_MIN_MS) {
+    slide('', k(`Your ${Y} on Cloudwave`), h('p', { class: 'wr-mid', text: 'Not much to wrap yet' }),
+      h('p', { class: 'wr-p', text: 'Wrapped fills in as you listen. Play some music and come back later.' }));
+  } else {
+    // 1. the total, counting up
+    const mins = Math.round(w.ms / 6e4), hrs = w.ms / 36e5, big = h('p', { class: 'wr-big', text: reduce ? mins.toLocaleString() : '0' });
+    const since = w.from > new Date(Y, 0, 2).getTime() ? `Counted on this PC since ${new Date(w.from).toLocaleDateString(undefined, { month: 'long', day: 'numeric' })}.` : 'Counted on this PC.';
+    slide('', k(`Your ${Y} on Cloudwave`), big, h('p', { class: 'wr-mid', text: mins === 1 ? 'minute of music' : 'minutes of music' }),
+      hrs >= 48 ? h('p', { class: 'wr-p', text: `That’s ${Math.round(hrs).toLocaleString()} hours, or about ${plural(Math.round(hrs / 24), 'full day')} with music on.` })
+        : hrs >= 2 ? h('p', { class: 'wr-p', text: `That’s about ${Math.round(hrs)} hours with music on.` }) : null,
+      h('p', { class: 'wr-p dim', text: [plural(w.plays, 'play'), plural(w.songCount, 'song'), plural(w.artistCount, 'artist')].join(' · ') }),
+      h('p', { class: 'wr-foot', text: since }));
+    onShow[0] = () => {
+      if (reduce) return;
+      const t0 = performance.now();
+      const step = (now) => {
+        const p = Math.min(1, (now - t0) / 1200);
+        big.textContent = Math.round(mins * (1 - Math.pow(1 - p, 3))).toLocaleString();
+        if (p < 1 && WR.el) requestAnimationFrame(step);
+      };
+      requestAnimationFrame(step);
+    };
+    // 2. the year, day by day
+    const cal = h('div', { class: 'wr-cal', 'aria-hidden': 'true' }), months = h('div', { class: 'wr-months' }), heat = h('div', { class: 'wr-heat' });
+    for (let m = 0; m < 12; m++) {
+      const doy = Math.round((new Date(Y, m, 1) - new Date(Y, 0, 1)) / 864e5);
+      months.append(h('span', { style: `grid-column:${Math.floor((w.offset + doy) / 7) + 1}/span 4`, text: new Date(Y, m, 1).toLocaleDateString(undefined, { month: 'short' }) }));
+    }
+    for (let i = 0; i < w.offset; i++) heat.append(h('i', { class: 'pad' }));
+    const peak = Math.max(1, ...w.cal);
+    for (const v of w.cal) heat.append(h('i', { class: v < 0 ? 'fut' : v < WRAP_DAY_MS ? '' : 'l' + Math.max(1, Math.ceil(4 * Math.sqrt(v / peak))) }));
+    cal.append(months, heat);
+    slide('', k('Your year, day by day'), h('p', { class: 'wr-mid', text: `You listened on ${plural(w.listened, 'day')}` }),
+      h('p', { class: 'wr-p dim', text: [w.streak > 1 ? `Longest streak: ${w.streak} days in a row` : '', w.top ? `Biggest day: ${w.top.day.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}, ${fmtHours(w.top.ms)}` : ''].filter(Boolean).join(' · ') }),
+      cal, h('p', { class: 'wr-foot', text: 'Brighter squares mean more listening that day.' }));
+    // 3. top artist
+    if (w.artists.length) {
+      const A = w.artists[0], profile = (id) => { WR.close(); go({ v: 'user', id: Number(id) }); };
+      const initials = (A.name || '?').split(/\s+/).map((s) => Array.from(s)[0] || '').join('').slice(0, 2).toUpperCase();
+      slide('center', k('Your top artist'),
+        h('button', { class: 'wr-avatar', title: 'Open profile', onclick: () => profile(A.id) }, h('span', { text: initials }), imgEl(artUrl(A.av, 't500x500'), '')),
+        h('button', { class: 'wr-name', title: 'Open profile', onclick: () => profile(A.id), text: A.name || 'Unknown artist' }),
+        h('p', { class: 'wr-p dim', text: `${fmtHours(A.ms)} together · ${plural(A.n, 'play')}` }),
+        w.artists.length > 1 ? h('div', { class: 'wr-also' }, h('span', { text: 'Then' }),
+          ...w.artists.slice(1).map((a) => h('button', { class: 'wr-chip', title: 'Open profile', onclick: () => profile(a.id), text: a.name || 'Unknown artist' }))) : null);
+    }
+    // 4. top songs
+    if (w.songs.length) {
+      const play = async (i) => {
+        try {
+          const list = await hydrate(w.songs.map((s) => ({ id: Number(s.id) })));
+          if (!list.length) throw new Error('not available');
+          const idx = list.findIndex((t) => String(t.id) === w.songs[i].id);
+          playFrom(list, Math.max(0, idx), { name: `Your top songs of ${Y}` });
+          WR.close();
+        } catch (e) { toast('Couldn’t play that: ' + e.message, true); }
+      };
+      slide('', k(`Your top songs of ${Y}`),
+        h('div', { class: 'wr-list' }, ...w.songs.map((s, i) => h('button', { class: 'wr-row', title: 'Play', onclick: () => play(i) },
+          h('b', { class: 'wr-rank', text: String(i + 1) }), imgEl(artUrl(s.art, 't300x300'), 'wr-art'),
+          h('div', { class: 'wr-meta' }, h('b', { text: s.t || 'Unknown song' }), h('span', { text: s.a })),
+          h('span', { class: 'wr-num', text: plural(s.n, 'play') })))),
+        h('button', { class: 'btn primary wr-play', onclick: () => play(0) }, ic('play'), 'Play these'));
+    }
+    // 5. the share picture (drawn when you get there)
+    const pic = h('img', { class: 'wr-pic', alt: `Your Cloudwave Wrapped ${Y} picture` });
+    const save = h('button', { class: 'btn primary', disabled: true }, ic('download'), 'Save picture');
+    const copy = h('button', { class: 'btn', disabled: true }, ic('copy'), 'Copy picture');
+    let blob = null, url = '';
+    cleanup.push(() => { if (url) URL.revokeObjectURL(url); });
+    save.onclick = async () => {
+      save.disabled = true;
+      try {
+        const r = await fetch('/wrapped-export?year=' + Y, { method: 'POST', headers: { 'content-type': 'image/png' }, body: blob });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(j.error || 'save failed');
+        toast(`Saved “${j.file}” to your Downloads`);
+      } catch (e) { toast('Couldn’t save the picture: ' + e.message, true); }
+      save.disabled = false;
+    };
+    copy.onclick = () => navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]).then(() => toast('Picture copied'), () => toast('Clipboard unavailable', true));
+    slide('center', k('Share your year'), h('div', { class: 'wr-pic-box' }, pic), h('div', { class: 'wr-actions' }, save, copy));
+    onShow[slides.length - 1] = async () => {
+      if (blob) return;
+      try {
+        blob = await wrapPicture(w);
+        if (!WR.el || !blob) return;
+        url = URL.createObjectURL(blob);
+        pic.src = url;
+        save.disabled = copy.disabled = false;
+      } catch { toast('Couldn’t draw the picture', true); }
+    };
+  }
+  // the frame: slides, dots, back / next; Esc closes, arrow keys move
+  const dots = h('div', { class: 'wr-dots' }, ...slides.map(() => h('i')));
+  const back = h('button', { class: 'btn' }, ic('back'), 'Back'), next = h('button', { class: 'btn primary' });
+  const box = h('div', { class: 'wr-box' },
+    h('div', { class: 'wr-top' }, h('span', { text: `Cloudwave Wrapped ${Y}` }),
+      h('button', { class: 'round ghost', title: 'Close (Esc)', 'aria-label': 'Close', onclick: () => WR.close() }, ic('x'))),
+    h('div', { class: 'wr-stage' }, ...slides),
+    h('div', { class: 'wr-nav' }, back, dots, next));
+  const el = h('div', { id: 'wrapped', role: 'dialog', 'aria-modal': 'true', 'aria-label': `Cloudwave Wrapped ${Y}` }, box);
+  let at = -1;
+  const show = (i) => {
+    i = (i + slides.length) % slides.length;
+    if (i === at) return;
+    at = i;
+    slides.forEach((s, j) => { s.classList.toggle('on', j === i); s.inert = j !== i; });
+    [...dots.children].forEach((d, j) => d.classList.toggle('on', j === i));
+    back.disabled = i === 0;
+    const last = i === slides.length - 1;
+    next.replaceChildren(last ? 'Done' : 'Next', last ? '' : ic('chevron'));
+    if (onShow[i]) onShow[i]();
+  };
+  back.onclick = () => show(at - 1);
+  next.onclick = () => (at === slides.length - 1 ? WR.close() : show(at + 1));
+  const onKey = (e) => {
+    if (e.key === 'Escape') WR.close();
+    else if (e.key === 'ArrowRight' || e.key === 'PageDown') { if (at < slides.length - 1) show(at + 1); }
+    else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { if (at > 0) show(at - 1); }
+    else return;
+    e.preventDefault(); e.stopPropagation();
+  };
+  el.addEventListener('mousedown', (e) => { if (e.target === el) WR.close(); });
+  window.addEventListener('keydown', onKey, true);
+  const before = document.activeElement;
+  WR.el = el;
+  WR.close = () => {
+    window.removeEventListener('keydown', onKey, true);
+    el.remove(); cleanup.forEach((f) => f());
+    WR.el = null; WR.close = null;
+    if (before && before.isConnected) before.focus();
+  };
+  document.body.append(el);
+  show(0);
+  next.focus();
+}
+// The share picture: 1080×1350 PNG in the theme's accent colours. Covers come through Cloudwave's
+// own /img, so the canvas stays readable; a cover that fails to load is just left out.
+async function wrapPicture(w) {
+  const cs = getComputedStyle(document.body);
+  const v = (name, d) => cs.getPropertyValue(name).trim() || d;
+  const ac = v('--accent', '#ff5a1f'), ac2 = v('--accent-2', '#ff2e93'), fg = v('--accent-fg', '#fff');
+  const font = cs.fontFamily || 'Segoe UI, sans-serif';
+  try { await document.fonts.ready; } catch { /* system font */ }
+  const load = (src) => new Promise((res) => {
+    if (!src) return res(null);
+    const im = new Image(), t = setTimeout(() => res(null), 4000);
+    im.onload = () => { clearTimeout(t); res(im); };
+    im.onerror = () => { clearTimeout(t); res(null); };
+    im.src = src;
+  });
+  const A = w.artists[0];
+  const av = A ? await load(artUrl(A.av, 't500x500')) : null;
+  const W = 1080, H = 1350, P = 96;
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const x = c.getContext('2d');
+  const g = x.createLinearGradient(0, 0, W, H);
+  g.addColorStop(0, ac); g.addColorStop(1, ac2);
+  x.fillStyle = g; x.fillRect(0, 0, W, H);
+  const glow = x.createRadialGradient(W * 0.15, H * 0.08, 0, W * 0.15, H * 0.08, W * 0.9);
+  glow.addColorStop(0, 'rgba(255,255,255,.22)'); glow.addColorStop(1, 'rgba(255,255,255,0)');
+  x.fillStyle = glow; x.fillRect(0, 0, W, H);
+  x.fillStyle = fg; x.strokeStyle = fg; x.textBaseline = 'alphabetic';
+  const setFont = (wt, px) => { x.font = `${wt} ${px}px ${font}`; };
+  const fit = (s, max) => {
+    s = String(s || '');
+    if (x.measureText(s).width <= max) return s;
+    const ch = Array.from(s);
+    let lo = 0, hi = ch.length;
+    while (lo < hi) { const m = (lo + hi + 1) >> 1; if (x.measureText(ch.slice(0, m).join('') + '…').width <= max) lo = m; else hi = m - 1; }
+    return ch.slice(0, lo).join('').trimEnd() + '…';
+  };
+  const text = (s, px, wt, X, Y, alpha = 1, max = W - P - X) => { setFont(wt, px); x.globalAlpha = alpha; x.fillText(fit(s, max), X, Y); x.globalAlpha = 1; };
+  text(`Cloudwave Wrapped ${w.year}`, 44, 600, P, 170, 0.9);
+  const mins = Math.round(w.ms / 6e4).toLocaleString();
+  let px = 210;
+  setFont(800, px);
+  while (px > 80 && x.measureText(mins).width > W - 2 * P) setFont(800, (px -= 10));
+  x.fillText(mins, P, 400);
+  text(Math.round(w.ms / 6e4) === 1 ? 'minute of music' : 'minutes of music', 54, 500, P, 480);
+  let y = 560;
+  if (A) {
+    const D = 170, cx = P + D / 2, cy = y + D / 2;
+    x.save(); x.beginPath(); x.arc(cx, cy, D / 2, 0, Math.PI * 2); x.closePath(); x.clip();
+    if (av) { x.drawImage(av, P, y, D, D); } else { x.globalAlpha = 0.2; x.fillRect(P, y, D, D); x.globalAlpha = 1; setFont(700, 64); x.textAlign = 'center'; x.fillText((Array.from(A.name || '?')[0] || '?').toUpperCase(), cx, cy + 22); x.textAlign = 'left'; }
+    x.restore();
+    text('Top artist', 34, 500, P + D + 40, y + 62, 0.8);
+    text(A.name || 'Unknown artist', 64, 700, P + D + 40, y + 138);
+    y += D + 90;
+  }
+  if (w.songs.length) {
+    text('Top songs', 34, 500, P, y, 0.8);
+    y += 66;
+    w.songs.forEach((s, i) => {
+      text(String(i + 1), 40, 700, P, y, 0.75);
+      setFont(600, 40);
+      const room = W - 2 * P - 64, title = fit(s.t || 'Unknown song', s.a ? room * 0.68 : room);
+      x.fillText(title, P + 64, y);
+      const used = x.measureText(title).width;
+      if (s.a && room - used > 120) text(' · ' + s.a, 34, 500, P + 64 + used, y, 0.75, room - used);
+      y += 62;
+    });
+  }
+  const cols = [['Plays', w.plays.toLocaleString()], ['Songs', w.songCount.toLocaleString()], w.streak > 1 ? ['Streak', `${w.streak} days`] : ['Days', w.listened.toLocaleString()]];
+  const cw = (W - 2 * P) / 3;
+  cols.forEach(([l, val], i) => { text(l, 30, 500, P + i * cw, H - 130, 0.8, cw - 20); text(val, 52, 700, P + i * cw, H - 72, 1, cw - 20); });
+  return new Promise((res) => c.toBlob(res, 'image/png'));
+}
 // Settings → Account: your listening on this PC.
 function statsSection() {
   const box = h('div', { class: 'stats' });
@@ -4139,6 +4692,8 @@ function statsSection() {
       h('div', { class: 'stat-cols' },
         h('div', {}, h('div', { class: 'stat-head', text: 'Most played songs' }), ...(songs.length ? songs.map(songRow) : [empty('Songs show up here after you’ve heard 30 seconds of them.')])),
         h('div', {}, h('div', { class: 'stat-head', text: 'Top artists' }), ...(artists.length ? artists.map(artistRow) : [empty('Artists show up after a minute of listening.')]))),
+      h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: `Wrapped ${wrapYear()}` }), h('span', { text: 'Your year in music: minutes listened, top songs, top artist and a picture to share.' })),
+        h('button', { class: 'btn small', onclick: () => { const Y = wrapYear(); closeModal(); openWrapped(Y); } }, ic('sparkle'), 'Open Wrapped')),
       h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Reset stats' }), h('span', { text: 'Starts counting from zero. Your ratings, likes and playlists aren’t touched.' })),
         h('button', { class: 'btn small', onclick: async () => {
           if (!(await confirmDialog('Reset your stats?', 'Time in Cloudwave, listening time, plays and your top songs and artists go back to zero. This can’t be undone.', 'Reset', true))) return;
@@ -4383,6 +4938,7 @@ window.cw = {
     else if (c === 'exit') quitApp();
     else if (c.startsWith('seek:')) { const r = Number(c.slice(5)); if (r >= 0 && r <= 1) seekTo(r * curDur()); }
   },
+  onAutostartFailed: () => toast('Couldn’t change Windows’ startup apps', true),
   // the window went to the tray: the first time ever, Windows shows where it went
   onTrayHidden: () => {
     if (!S.set.trayTipSeen) { S.set.trayTipSeen = true; saveSettings(); sendIpc('tray-tip'); }
@@ -4407,10 +4963,12 @@ async function startApp(me) {
   if (me.avatar_url) av.src = artUrl(me.avatar_url, 'large');
   $('#username').textContent = me.username || '';
   paintLikes();
-  loadStats();
+  STATS.ready = loadStats();
   await loadRatings();
   loadLiked();
   loadPlan();
+  applySpeed();
+  applyUsage();
   loadReposts();
   loadPlaylists();
   const last = store.get('cw.last', null);
@@ -4495,6 +5053,8 @@ function wire() {
   $('#np-openq').onclick = () => go({ v: 'queue' });
   $('#np-close').onclick = () => { S.set.npOpen = false; saveSettings(); applyAppearance(); $('#btn-np').classList.remove('on'); };
   $('#btn-immersive').onclick = toggleImmersive;
+  // the app shell shows the small always-on-top player and hides this window (music keeps going)
+  $('#btn-mini').onclick = () => { trayState(); sendIpc('mini'); };
   $('#imm-close').onclick = toggleImmersive;
   $('#disc').onclick = toggleImmersive;
   const goArtist = () => { const t = S.current; if (t && t.user) go({ v: 'user', id: t.user.id }); };
@@ -4549,7 +5109,7 @@ function onKey(e) {
   if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); $('#nav-fwd').click(); return; }
   if (typing || !S.me || document.body.classList.contains('gated')) return;
   // a dialog is asking something: player shortcuts wait until it's answered
-  if (document.querySelector('.pop-back')) return;
+  if (document.querySelector('.pop-back, #wrapped')) return;
   if (e.ctrlKey && e.key === 'ArrowRight') { e.preventDefault(); next(false); return; }
   if (e.ctrlKey && e.key === 'ArrowLeft') { e.preventDefault(); prev(); return; }
   if (e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'r') { e.preventDefault(); if (!e.repeat) cycleRepeat(); return; }
@@ -4581,6 +5141,7 @@ async function boot() {
   renderQueuePanel();
   renderRatedSidebar();
   sendTray();
+  sendAutostart();
   // The native window reports focus via cw.onFocus; these are a fallback inside the webview.
   setFocused(document.hasFocus());
   window.addEventListener('focus', () => setFocused(true));

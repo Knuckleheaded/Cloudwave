@@ -1110,6 +1110,8 @@ impl State {
             ("DELETE", "/themeimg") => self.r_themeimg_delete(&req),
             ("POST", "/themeimg/prune") => self.r_themeimg_prune(req.body()),
             ("POST", "/theme-export") => self.r_theme_export(&req),
+            ("POST", "/wrapped-export") => self.r_wrapped_export(&req),
+            ("GET", "/usage") => json_resp(200, &crate::usage::sample()),
             ("GET", "/userfont") => self.r_font_get(),
             ("POST", "/font") => self.r_font_put(req.body()),
             ("DELETE", "/font") => {
@@ -1804,20 +1806,43 @@ impl State {
         if !ok {
             return err(400, "not a theme");
         }
-        let name = safe_file_stem(&query_param(req, "name").unwrap_or_default());
-        let Some(dir) = downloads_dir() else { return err(500, "Downloads folder not found") };
-        let mut path = dir.join(format!("{name}.cwtheme"));
-        let mut n = 2;
-        while path.exists() && n < 1000 {
-            path = dir.join(format!("{name} ({n}).cwtheme"));
-            n += 1;
-        }
-        if std::fs::write(&path, body).is_err() {
-            return err(500, "could not save the file");
-        }
-        reveal_in_explorer(&path);
-        json_resp(200, &json!({ "ok": true, "file": path.file_name().map(|f| f.to_string_lossy().into_owned()) }))
+        save_to_downloads(&safe_file_stem(&query_param(req, "name").unwrap_or_default()), "cwtheme", body)
     }
+
+    /// Saves a Wrapped share picture (a PNG drawn by the UI) to Downloads and shows it in Explorer.
+    /// Only the year (four digits) comes from the request; the rest of the name is fixed.
+    fn r_wrapped_export(&self, req: &Request<Vec<u8>>) -> Resp {
+        let body = req.body();
+        if body.len() > 8 << 20 {
+            return err(413, "picture too large");
+        }
+        if !body.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return err(400, "not a PNG picture");
+        }
+        let year = query_param(req, "year").filter(|y| y.len() == 4 && y.bytes().all(|b| b.is_ascii_digit()));
+        let name = match year {
+            Some(y) => format!("Cloudwave Wrapped {y}"),
+            None => "Cloudwave Wrapped".to_string(),
+        };
+        save_to_downloads(&name, "png", body)
+    }
+}
+
+/// Writes `body` to Downloads as "<stem>.<ext>" (or "<stem> (2).<ext>", … if taken) and selects
+/// it in Explorer. `stem` and `ext` must already be safe file-name text.
+fn save_to_downloads(stem: &str, ext: &str, body: &[u8]) -> Resp {
+    let Some(dir) = downloads_dir() else { return err(500, "Downloads folder not found") };
+    let mut path = dir.join(format!("{stem}.{ext}"));
+    let mut n = 2;
+    while path.exists() && n < 1000 {
+        path = dir.join(format!("{stem} ({n}).{ext}"));
+        n += 1;
+    }
+    if std::fs::write(&path, body).is_err() {
+        return err(500, "could not save the file");
+    }
+    reveal_in_explorer(&path);
+    json_resp(200, &json!({ "ok": true, "file": path.file_name().map(|f| f.to_string_lossy().into_owned()) }))
 }
 
 /// Each song's rating after a sync. `on_sc` says which ★ playlists a song is in on SoundCloud.

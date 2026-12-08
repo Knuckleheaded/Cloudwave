@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod discord;
 mod dpapi;
 mod net;
 mod thumbbar;
 mod tray;
 mod update;
+mod usage;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -605,6 +607,25 @@ fn place_popup(w: &Window, x: i32, y: i32) {
     w.set_outer_position(PhysicalPosition::new(px, py));
 }
 
+/// Leaves the pinned mode (remembering where the mini player was) and tells its page.
+fn unpin(p: &TrayPopup, mini: &mut bool, mini_at: &mut Option<(i32, i32)>) {
+    if *mini {
+        *mini = false;
+        if let Some(a) = popup_anchor(&p.window) {
+            *mini_at = Some(a);
+        }
+        let _ = p.webview.evaluate_script("window.tray&&window.tray.pin(false)");
+    }
+}
+
+/// The point place_popup would need to put the mini player back exactly where it is now.
+fn popup_anchor(w: &Window) -> Option<(i32, i32)> {
+    let p = w.outer_position().ok()?;
+    let s = w.inner_size();
+    let gap = (10.0 * w.scale_factor()).round() as i32;
+    Some((p.x + s.width as i32 / 2, p.y + s.height as i32 + gap))
+}
+
 /// Shows the main window again (from the tray, or when Cloudwave is started a second time).
 fn show_main(window: &Window, webview: &WebView) {
     window.set_visible(true);
@@ -673,11 +694,13 @@ fn main() {
     }
     let data_dir = net::data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
+    // Started by Windows at sign-in ("Start with Windows"): open minimized, without taking focus.
+    let at_signin = std::env::args().any(|a| a == autostart::ARG);
     // Already running (perhaps hidden in the tray): bring that one forward instead of opening a
     // second window. An older version that can't be woken gets a second window sharing its engine,
     // as before. Otherwise make sure no closing engine still holds the profiles before ours opens them.
     if another_instance_running() {
-        if tray::wake_running() {
+        if at_signin || tray::wake_running() {
             return;
         }
     } else {
@@ -721,8 +744,13 @@ fn main() {
         .with_undecorated_shadow(true)
         .with_window_icon(Some(small))
         .with_taskbar_icon(Some(big))
+        .with_visible(!at_signin)
         .build(&event_loop)
         .expect("failed to create window");
+    if at_signin {
+        window.set_minimized(true);
+        window.set_visible(true);
+    }
     // before the WebView is built: creating it pumps messages, and Explorer's "taskbar button
     // created" message may already arrive then
     thumbbar::init(window.hwnd(), proxy.clone());
@@ -782,6 +810,10 @@ fn main() {
     // start-up); closing the window then only hides it.
     let mut tray = tray::Tray::new(proxy.clone());
     let mut popup: Option<TrayPopup> = None;
+    // The same mini player, pinned: always on top, stays when you click elsewhere, can be dragged,
+    // and the main window is hidden meanwhile. `mini_at` is where it was last (see popup_anchor).
+    let mut mini = false;
+    let mut mini_at: Option<(i32, i32)> = None;
     let mut np_state = String::from("{}"); // last now-playing state from the page, for the mini player
     let mut exit_at: Option<Instant> = None;
 
@@ -939,8 +971,38 @@ fn main() {
                     if let Some(t) = tray.as_mut() {
                         t.set_enabled(msg == "tray:1");
                     }
-                    if msg == "tray:0" {
+                    if msg == "tray:0" && !mini {
                         popup = None;
+                    }
+                }
+                // the "Start with Windows" setting (sent at start-up too, so a moved exe re-registers)
+                "autostart:1" | "autostart:0" => {
+                    if !autostart::set(msg == "autostart:1") {
+                        net::append_log(&data_dir, &format!("autostart: couldn't update Windows ({msg})"));
+                        let _ = webview.evaluate_script("window.cw&&window.cw.onAutostartFailed&&window.cw.onAutostartFailed()");
+                    }
+                }
+                // the player bar's mini player button: pin the mini player and hide this window
+                "mini" => {
+                    if popup.is_none() {
+                        popup = open_tray_popup(target, &mut main_ctx, &state, &proxy);
+                    }
+                    if let Some(p) = popup.as_mut() {
+                        mini = true;
+                        // where it was last time, else the bottom-right corner of this window's screen
+                        let at = mini_at.or_else(|| {
+                            window.current_monitor().map(|m| {
+                                let (mp, ms) = (m.position(), m.size());
+                                (mp.x + ms.width as i32 - 1, mp.y + ms.height as i32 - 1)
+                            })
+                        });
+                        if let Some((x, y)) = at {
+                            place_popup(&p.window, x, y);
+                        }
+                        let _ = p.webview.evaluate_script(&format!("window.tray&&(window.tray.pin(true),window.tray.set({np_state}))"));
+                        p.show();
+                        window.set_visible(false);
+                        let _ = webview.set_visible(false); // stop rendering; audio keeps playing
                     }
                 }
                 // first time the window went to the tray: say where it is
@@ -1038,14 +1100,16 @@ fn main() {
             Event::UserEvent(UserEvent::Tray(e)) => match e {
                 tray::TrayEvent::Open => {
                     if let Some(p) = popup.as_mut() {
+                        unpin(p, &mut mini, &mut mini_at);
                         p.hide();
                     }
                     show_main(&window, &webview);
                 }
                 // something else came to the front. Right after opening, that can still be the
-                // taskbar you just clicked, so give the mini player a moment first.
+                // taskbar you just clicked, so give the mini player a moment first. The pinned
+                // mini player stays.
                 tray::TrayEvent::Away => {
-                    if let Some(p) = popup.as_mut().filter(|p| p.shown && p.shown_at.elapsed() > Duration::from_millis(400)) {
+                    if let Some(p) = popup.as_mut().filter(|p| !mini && p.shown && p.shown_at.elapsed() > Duration::from_millis(400)) {
                         p.hide();
                     }
                 }
@@ -1059,6 +1123,8 @@ fn main() {
                         popup = open_tray_popup(target, &mut main_ctx, &state, &proxy);
                     }
                     if let Some(p) = popup.as_mut() {
+                        // right-clicking the tray icon turns a pinned mini player back into the tray one
+                        unpin(p, &mut mini, &mut mini_at);
                         place_popup(&p.window, x, y);
                         let _ = p.webview.evaluate_script(&format!("window.tray&&window.tray.set({np_state})"));
                         p.show();
@@ -1073,13 +1139,23 @@ fn main() {
                 let cmd = match msg.as_str() {
                     "ready" => {
                         if let Some(p) = &popup {
-                            let _ = p.webview.evaluate_script(&format!("window.tray&&window.tray.set({np_state})"));
+                            let _ = p.webview.evaluate_script(&format!("window.tray&&(window.tray.pin({mini}),window.tray.set({np_state}))"));
                         }
                         None
                     }
                     "play" | "next" | "prev" => Some(msg.clone()),
+                    // moving the pinned mini player by its empty space
+                    "drag" => {
+                        if let Some(p) = popup.as_ref().filter(|_| mini) {
+                            let _ = p.window.drag_window();
+                        }
+                        None
+                    }
+                    // Escape or the mouse leaving: only the tray pop-up goes away by itself
+                    "hide" if mini => None,
                     "open" | "hide" => {
-                                if let Some(p) = popup.as_mut() {
+                        if let Some(p) = popup.as_mut() {
+                            unpin(p, &mut mini, &mut mini_at);
                             p.hide();
                         }
                         if msg == "open" {

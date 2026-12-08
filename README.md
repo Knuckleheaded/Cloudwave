@@ -33,12 +33,17 @@
 - **Adaptive colours** that follow the cover art
 - **Gapless playback**: the next song starts the moment one ends
 - **Crossfade** (1–12 s) with **Smart transitions** that use each song's waveform to skip silent endings and intros
+- **Volume leveling** so quiet and loud uploads play at about the same loudness (optional)
+- **Speed and reverb**: 0.5×–1.5×, keep pitch or not, and a **Slowed + reverb** preset
 - **Autoplay**: when your playlist or queue ends, similar songs keep playing, like SoundCloud's autoplay station
 - **Timed comments** under the progress bar that pop up as the song reaches them (or only when you hover them); press **C** to comment at the current moment
 - **Your stats** in Settings → Account: hours in Cloudwave, listening time, most played songs and artists (kept on your PC)
+- **Cloudwave Wrapped**: your year in music (minutes, day-by-day calendar, top artist, top songs) in your theme's
+  colours, with a picture to save or copy
 - **Discord status**: "Listening to Cloudwave" with song, cover and a Listen button
 - **Keeps playing in the tray** when you close the window (optional); right-click the icon for a mini player with
   progress bar, play/pause, previous/next and Exit
+- **Mini player** that stays on top of other windows, and **Start with Windows** (optional)
 - **Taskbar controls**: previous, play/pause and next under the taskbar preview, and the song name as the window title
 - **Go+ / Artist Pro badge** showing your plan and how long until it renews or ends
 
@@ -68,6 +73,8 @@
 - **Resizable library**: drag its edge, or click **Your Library** to fold it into a rail of covers; on small windows
   (or a big UI scale) it folds by itself and the panels make room
 - **Save** other people's playlists to your library
+- **Save the queue** as a playlist
+- **Shuffle that favors your ratings**: higher-rated songs come up sooner (optional)
 
 </td>
 <td width="50%" valign="top">
@@ -100,7 +107,8 @@ and send the `.cwtheme` file.
 
 Cloudwave caps its animations at about 30 fps and only animates while music is playing, so a 144 Hz or 240 Hz
 monitor doesn't burn CPU. While playing with every effect on it uses roughly a fifth of one CPU core; paused, close to
-nothing. Eco mode pauses everything while the window is in the background.
+nothing. Eco mode pauses everything while the window is in the background. To check, turn on the **Usage Overlay**
+(Settings → Appearance → Performance): it shows Cloudwave's CPU and memory use and the visualizer's frame rate.
 
 ## 📦 Download
 
@@ -166,7 +174,7 @@ Releases are built by [GitHub Actions](.github/workflows/release.yml) from the t
 - Everything from SoundCloud is shown as text, never as HTML. Shared theme codes are strictly validated.
 - Background pictures are decoded and re-encoded before they're saved, so only plain pixels are kept (no metadata,
   no scripts). They stay in `%APPDATA%\Cloudwave\themes` and are only shared when you save a theme file.
-- Listening stats are counted on your PC (`%APPDATA%\Cloudwave\stats-*.json`) and never sent anywhere.
+- Listening stats (and Wrapped, which is made from them) are counted on your PC (`%APPDATA%\Cloudwave\stats-*.json`) and never sent anywhere.
 - Comments are posted only after you confirm them, as plain text (1–1000 characters), and you can delete your own.
 - The Discord status is **off by default** and only talks to the Discord app on your PC.
 - The update check only asks this repository's GitHub releases. An update is installed only when you click

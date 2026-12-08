@@ -30,7 +30,15 @@
   }
   const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
 
+  // pinned: the always-on-top mini player (from the player bar), not the tray pop-up. It stays
+  // when you click elsewhere, and you move it by dragging any empty part of it.
+  let pinned = false;
   window.tray = {
+    pin(on) {
+      pinned = !!on;
+      document.body.classList.toggle('pinned', pinned);
+      $('open').title = pinned ? 'Back to the full window' : 'Open Cloudwave';
+    },
     set(s) {
       if (!s || typeof s !== 'object') return;
       st = { playing: !!s.playing, run: !!s.run, pos: Math.max(0, num(s.pos)), dur: Math.max(0, num(s.dur)), at: num(s.at) };
@@ -79,8 +87,11 @@
   });
   bar.addEventListener('lostpointercapture', () => { if (dragging) { dragging = false; bar.classList.remove('drag'); paint(); } });
 
+  document.addEventListener('pointerdown', (e) => {
+    if (pinned && e.button === 0 && !e.target.closest('button, .bar')) { e.preventDefault(); send('drag'); }
+  });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') send('hide');
+    if (e.key === 'Escape') { if (!pinned) send('hide'); }
     else if (e.key === ' ' && !e.repeat && !(e.target instanceof HTMLButtonElement)) { e.preventDefault(); send('play'); }
   });
   document.addEventListener('visibilitychange', () => { paint(); loop(); });
@@ -90,7 +101,7 @@
   let leaveT = 0;
   document.documentElement.addEventListener('pointerleave', () => {
     clearTimeout(leaveT);
-    leaveT = setTimeout(() => { if (!document.hasFocus()) send('hide'); }, 1500);
+    leaveT = setTimeout(() => { if (!pinned && !document.hasFocus()) send('hide'); }, 1500);
   });
   document.documentElement.addEventListener('pointerenter', () => clearTimeout(leaveT));
   send('ready');
