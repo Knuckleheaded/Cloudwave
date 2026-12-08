@@ -4,6 +4,7 @@ mod autostart;
 mod discord;
 mod dpapi;
 mod net;
+mod stats;
 mod thumbbar;
 mod tray;
 mod update;
@@ -17,7 +18,7 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Fullscreen, Icon, ResizeDirection, Window, WindowBuilder};
 use url::Url;
-use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+use wry::{MemoryUsageLevel, NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
 const APP_URL: &str = "https://app.localhost/";
 const TRAY_URL: &str = "https://app.localhost/tray.html";
@@ -626,13 +627,26 @@ fn popup_anchor(w: &Window) -> Option<(i32, i32)> {
     Some((p.x + s.width as i32 / 2, p.y + s.height as i32 + gap))
 }
 
+/// Shows or hides the main page. Hidden (minimized, in the tray, or behind the pinned mini player)
+/// Chromium stops drawing it and is asked to give back the memory it can spare (caches, freed
+/// heap); its scripts and the audio keep running. Shown again, it goes back to normal.
+fn show_page(webview: &WebView, on: bool) {
+    if on {
+        let _ = webview.set_memory_usage_level(MemoryUsageLevel::Normal);
+        let _ = webview.set_visible(true);
+    } else {
+        let _ = webview.set_visible(false);
+        let _ = webview.set_memory_usage_level(MemoryUsageLevel::Low);
+    }
+}
+
 /// Shows the main window again (from the tray, or when Cloudwave is started a second time).
 fn show_main(window: &Window, webview: &WebView) {
     window.set_visible(true);
     if window.is_minimized() {
         window.set_minimized(false);
     }
-    let _ = webview.set_visible(true);
+    show_page(webview, true);
     window.set_focus();
 }
 
@@ -824,7 +838,7 @@ fn main() {
         let close_main = |control_flow: &mut ControlFlow| {
             if tray_on {
                 window.set_visible(false);
-                let _ = webview.set_visible(false); // stop rendering; audio keeps playing
+                show_page(&webview, false); // stop rendering; audio keeps playing
                 let _ = webview.evaluate_script("window.cw&&window.cw.onTrayHidden&&window.cw.onTrayHidden()");
             } else {
                 *control_flow = ControlFlow::Exit;
@@ -844,12 +858,12 @@ fn main() {
                     match event {
                         WindowEvent::CloseRequested => close_main(control_flow),
                         WindowEvent::Resized(_) => {
-                            // Minimized: hide the WebView so Chromium stops rendering entirely
-                            // (audio keeps playing). This is what Microsoft recommends for WebView2.
+                            // Minimized: hide the WebView so Chromium stops rendering entirely and
+                            // frees what it can (audio keeps playing), as Microsoft recommends.
                             let min = window.is_minimized();
                             if min != was_min {
                                 was_min = min;
-                                let _ = webview.set_visible(!min);
+                                show_page(&webview, !min);
                             }
                             let m = window.is_maximized();
                             if !min && m != was_max {
@@ -1002,7 +1016,7 @@ fn main() {
                         let _ = p.webview.evaluate_script(&format!("window.tray&&(window.tray.pin(true),window.tray.set({np_state}))"));
                         p.show();
                         window.set_visible(false);
-                        let _ = webview.set_visible(false); // stop rendering; audio keeps playing
+                        show_page(&webview, false); // stop rendering; audio keeps playing
                     }
                 }
                 // first time the window went to the tray: say where it is

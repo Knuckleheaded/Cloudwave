@@ -107,7 +107,8 @@ and send the `.cwtheme` file.
 
 Cloudwave caps its animations at about 30 fps and only animates while music is playing, so a 144 Hz or 240 Hz
 monitor doesn't burn CPU. While playing with every effect on it uses roughly a fifth of one CPU core; paused, close to
-nothing. Eco mode pauses everything while the window is in the background. To check, turn on the **Usage Overlay**
+nothing. Eco mode pauses everything while the window is in the background. Minimized or in the tray, Cloudwave stops
+drawing and hands back the memory it can spare, while the music keeps playing. To check, turn on the **Usage Overlay**
 (Settings → Appearance → Performance): it shows Cloudwave's CPU and memory use and the visualizer's frame rate.
 
 ## 📦 Download

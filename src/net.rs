@@ -79,6 +79,8 @@ pub struct State {
     init: Mutex<bool>,
     cid_lock: Mutex<()>,
     rate_lock: Mutex<()>,
+    /// One reader or writer at a time for the stats and last-song files.
+    file_lock: Mutex<()>,
     img: Mutex<ImgCache>,
     bridge: std::sync::OnceLock<Bridge>,
     pub update: crate::update::Updater,
@@ -161,6 +163,32 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, data)?;
     std::fs::rename(&tmp, path)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// The saved stats; Ok(None) if there are none yet. A file that can't be read right now (another
+/// program has it open, say) is an error to retry later, never "no stats": answering that with
+/// empty stats is how a whole history gets overwritten. A file that isn't stats is kept aside.
+fn read_stats(path: &Path) -> Result<Option<crate::stats::Stats>, ()> {
+    match std::fs::read(path) {
+        Ok(b) => match serde_json::from_slice::<Value>(&b).ok().as_ref().and_then(crate::stats::Stats::parse) {
+            Some(s) => Ok(Some(s)),
+            None => {
+                let aside = path.with_extension(format!("unreadable-{}.json", now_ms() / 1000));
+                std::fs::rename(path, aside).map(|_| None).map_err(|_| ())
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+/// The last song as the UI saves it: an object with the track (`t`) and its numeric id.
+fn last_ok(v: &Value) -> bool {
+    v.get("t").and_then(|t| t.get("id")).map(|id| id.as_u64().is_some() || id.as_str().is_some_and(|s| (1..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))).unwrap_or(false)
 }
 
 fn token_chars_ok(t: &str) -> bool {
@@ -271,6 +299,7 @@ impl State {
             init: Mutex::new(false),
             cid_lock: Mutex::new(()),
             rate_lock: Mutex::new(()),
+            file_lock: Mutex::new(()),
             img: Mutex::new(ImgCache { map: HashMap::new(), order: VecDeque::new(), bytes: 0 }),
             bridge: std::sync::OnceLock::new(),
             update: crate::update::Updater::new(),
@@ -1091,6 +1120,9 @@ impl State {
             ("POST", "/comment/delete") => self.r_comment_delete(req.body()),
             ("GET", "/stats") => self.r_stats_get(),
             ("POST", "/stats") => self.r_stats_put(req.body()),
+            ("POST", "/stats/add") => self.r_stats_add(req.body()),
+            ("GET", "/last") => self.r_last_get(),
+            ("POST", "/last") => self.r_last_put(req.body()),
             ("POST", "/pl/create") => self.r_pl("create", req.body()),
             ("POST", "/pl/add") => self.r_pl("add", req.body()),
             ("POST", "/pl/remove") => self.r_pl("remove", req.body()),
@@ -1672,6 +1704,7 @@ impl State {
     // ---- Local listening stats --------------------------------------------------------------
     // Counted by the UI and kept only on this PC (per account), in a file rather than the
     // webview's storage so they survive anything that resets it. Never sent anywhere.
+    // The UI sends only what it counted since its last save (see stats.rs).
 
     fn stats_path(&self) -> Option<PathBuf> {
         self.my_id().map(|uid| self.dir.join(format!("stats-{uid}.json")))
@@ -1679,24 +1712,78 @@ impl State {
 
     fn r_stats_get(&self) -> Resp {
         let Some(path) = self.stats_path() else { return err(401, "not_logged_in") };
-        match std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(|v| v.is_object()) {
+        let _g = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        match read_stats(&path) {
+            Ok(Some(s)) => resp(200, "application/json; charset=utf-8", s.to_json()),
+            Ok(None) => json_resp(200, &json!({})),
+            Err(()) => err(503, "stats_busy"),
+        }
+    }
+
+    /// Adds what the UI counted since its last save to the file.
+    fn r_stats_add(&self, body: &[u8]) -> Resp {
+        if body.len() > 2 << 20 {
+            return err(413, "too large");
+        }
+        let Some(d) = serde_json::from_slice::<Value>(body).ok().as_ref().and_then(crate::stats::Stats::parse) else {
+            return err(400, "bad stats");
+        };
+        let Some(path) = self.stats_path() else { return err(401, "not_logged_in") };
+        let _g = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = match read_stats(&path) {
+            Ok(Some(s)) => s,
+            Ok(None) => crate::stats::Stats::blank(now_ms()),
+            Err(()) => return err(503, "stats_busy"), // the UI keeps the counts and tries again
+        };
+        s.add(&d);
+        match write_atomic(&path, &s.to_json()) {
+            Ok(_) => json_resp(200, &json!({ "ok": true })),
+            Err(_) => err(503, "stats_busy"),
+        }
+    }
+
+    /// Replaces the stats outright: only "Reset stats" does this.
+    fn r_stats_put(&self, body: &[u8]) -> Resp {
+        if body.len() > 2 << 20 {
+            return err(413, "too large");
+        }
+        let Some(s) = serde_json::from_slice::<Value>(body).ok().as_ref().and_then(crate::stats::Stats::parse) else {
+            return err(400, "bad stats");
+        };
+        let Some(path) = self.stats_path() else { return err(401, "not_logged_in") };
+        let _g = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        match write_atomic(&path, &s.to_json()) {
+            Ok(_) => json_resp(200, &json!({ "ok": true })),
+            Err(_) => err(500, "could not save stats"),
+        }
+    }
+
+    // ---- The song you were on ---------------------------------------------------------------
+    // So it comes back next time. A small file per account, like the stats.
+
+    fn last_path(&self) -> Option<PathBuf> {
+        self.my_id().map(|uid| self.dir.join(format!("last-{uid}.json")))
+    }
+
+    fn r_last_get(&self) -> Resp {
+        let Some(path) = self.last_path() else { return err(401, "not_logged_in") };
+        let _g = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        match std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(last_ok) {
             Some(v) => json_resp(200, &v),
             None => json_resp(200, &json!({})),
         }
     }
 
-    fn r_stats_put(&self, body: &[u8]) -> Resp {
-        if body.len() > 2 << 20 {
+    fn r_last_put(&self, body: &[u8]) -> Resp {
+        if body.len() > 16 << 10 {
             return err(413, "too large");
         }
-        let ok = serde_json::from_slice::<Value>(body).map(|v| v.get("v").and_then(|x| x.as_u64()) == Some(1)).unwrap_or(false);
-        if !ok {
-            return err(400, "bad stats");
-        }
-        let Some(path) = self.stats_path() else { return err(401, "not_logged_in") };
-        match write_atomic(&path, body) {
+        let Some(v) = serde_json::from_slice::<Value>(body).ok().filter(last_ok) else { return err(400, "bad song") };
+        let Some(path) = self.last_path() else { return err(401, "not_logged_in") };
+        let _g = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        match write_atomic(&path, &serde_json::to_vec(&v).unwrap_or_default()) {
             Ok(_) => json_resp(200, &json!({ "ok": true })),
-            Err(_) => err(500, "could not save stats"),
+            Err(_) => err(500, "could not save"),
         }
     }
 
@@ -1967,6 +2054,42 @@ fn font_type(b: &[u8]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stats_file_is_never_mistaken_for_empty() {
+        let dir = std::env::temp_dir().join(format!("cw-stats-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stats-1.json");
+        // none yet
+        assert!(matches!(read_stats(&path), Ok(None)));
+        // a real file
+        write_atomic(&path, br#"{"v":1,"since":5,"appMs":10,"listenMs":20,"plays":1,"days":{},"tracks":{},"artists":{},"years":{}}"#).unwrap();
+        assert!(matches!(read_stats(&path), Ok(Some(_))));
+        // open by another program that doesn't share it: an error to retry, not "none"
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+            assert!(read_stats(&path).is_err());
+        }
+        assert!(matches!(read_stats(&path), Ok(Some(_))));
+        // not stats any more: set aside (kept), then counted from scratch
+        std::fs::write(&path, b"{ broken").unwrap();
+        assert!(matches!(read_stats(&path), Ok(None)));
+        assert!(!path.exists());
+        let aside = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains("unreadable")).count();
+        assert_eq!(aside, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn last_song_shape() {
+        assert!(last_ok(&json!({ "t": { "id": 123 }, "pos": 4 })));
+        assert!(last_ok(&json!({ "t": { "id": "123" } })));
+        assert!(!last_ok(&json!({ "t": { "id": "12a" } })));
+        assert!(!last_ok(&json!({ "t": {} })));
+        assert!(!last_ok(&json!([1])));
+    }
 
     #[test]
     fn ui_writes_are_allowlisted() {

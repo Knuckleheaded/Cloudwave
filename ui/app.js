@@ -2271,10 +2271,23 @@ if ('mediaSession' in navigator) {
   set('seekto', (d) => { if (d && Number.isFinite(d.seekTime)) audio.currentTime = d.seekTime; });
 }
 
-function saveLast() {
-  if (!S.current) return;
+// The song you're on, so it comes back next time. The app keeps it in a file, like the stats,
+// so it doesn't depend on the webview's own storage; localStorage keeps a copy as before.
+function saveLast(final = false) {
+  if (!S.current) return Promise.resolve();
   const t = S.current;
-  store.set('cw.last', { t: { id: t.id, kind: 'track', title: t.title, artwork_url: t.artwork_url, duration: t.duration, full_duration: t.full_duration, permalink_url: t.permalink_url, user: t.user && { id: t.user.id, username: t.user.username, avatar_url: t.user.avatar_url }, publisher_metadata: t.publisher_metadata && { artist: t.publisher_metadata.artist } }, pos: audio.currentTime || 0, q: S.queue.name });
+  const v = { t: { id: t.id, kind: 'track', title: t.title, artwork_url: t.artwork_url, duration: t.duration, full_duration: t.full_duration, permalink_url: t.permalink_url, user: t.user && { id: t.user.id, username: t.user.username, avatar_url: t.user.avatar_url }, publisher_metadata: t.publisher_metadata && { artist: t.publisher_metadata.artist } }, pos: audio.currentTime || 0, q: S.queue.name, at: Date.now() };
+  store.set('cw.last', v);
+  const body = JSON.stringify(v);
+  if (body.length > 15000) return Promise.resolve();
+  return fetch('/last', { method: 'POST', headers: { 'content-type': 'application/json' }, body, keepalive: final, signal: AbortSignal.timeout(SAVE_TIMEOUT) }).then(() => {}, () => {});
+}
+// Whichever of the two copies is newer (older versions saved no time: the file wins then).
+async function loadLast() {
+  const ok = (l) => !!(l && l.t && l.t.id);
+  const file = await getJSON('/last').catch(() => null), local = store.get('cw.last', null);
+  if (ok(file) && (!ok(local) || (Number(file.at) || 0) >= (Number(local.at) || 0))) return file;
+  return ok(local) ? local : null;
 }
 
 // =============================================================================================
@@ -2636,7 +2649,10 @@ async function submitComment() {
 // Local stats: time in the app, listening time, most played songs and artists. Counted here
 // and saved to %APPDATA%\Cloudwave\stats-<account>.json; never sent anywhere.
 // =============================================================================================
-const STATS = { d: null, dirty: false, appT: 0, lt: 0, cur: null, saving: null, ready: Promise.resolve() };
+// d: what Settings shows (the saved stats plus what's counted since). add: only what's counted
+// since the last save; that's all a save sends, and the app adds it to the file. So two Cloudwave
+// pages, or a save that fails and is retried, can never wind the totals back.
+const STATS = { d: null, add: null, loaded: false, appT: 0, lt: 0, cur: null, saving: null, ready: Promise.resolve() };
 const STATS_MAX_TRACKS = 3000, STATS_MAX_ARTISTS = 1500, STATS_MAX_DAYS = 400;
 // Per calendar year (for Wrapped): [plays, ms] per song and artist; this year and last are kept.
 const STATS_YEARS = 2, STATS_YEAR_TRACKS = 1500, STATS_YEAR_ARTISTS = 800;
@@ -2664,11 +2680,45 @@ function sanitizeStats(x) {
   }
   return o;
 }
-async function loadStats() {
-  STATS.d = null;
-  try { STATS.d = sanitizeStats(await getJSON('/stats')); } catch { return; } // unreadable: count nothing rather than overwrite it
-  STATS.appT = performance.now();
+// Adds stats x into o (same shape; names and pictures come from x). Returns o.
+function statsMerge(o, x) {
+  o.appMs += x.appMs; o.listenMs += x.listenMs; o.plays += x.plays;
+  for (const [k, v] of Object.entries(x.days)) o.days[k] = (o.days[k] || 0) + v;
+  for (const [k, v] of Object.entries(x.tracks)) {
+    const t = o.tracks[k] || (o.tracks[k] = { n: 0, ms: 0, t: '', a: '', u: '', art: '' });
+    t.n += v.n; t.ms += v.ms;
+    if (v.t) { t.t = v.t; t.a = v.a; t.u = v.u; t.art = v.art; }
+  }
+  for (const [k, v] of Object.entries(x.artists)) {
+    const a = o.artists[k] || (o.artists[k] = { n: 0, ms: 0, name: '', av: '' });
+    a.n += v.n; a.ms += v.ms;
+    if (v.name) { a.name = v.name; a.av = v.av; }
+  }
+  for (const [y, v] of Object.entries(x.years)) {
+    const e = o.years[y] || (o.years[y] = { from: v.from, ms: 0, plays: 0, tracks: {}, artists: {} });
+    e.from = e.from && v.from ? Math.min(e.from, v.from) : e.from || v.from;
+    e.ms += v.ms; e.plays += v.plays;
+    for (const [dst, src] of [[e.tracks, v.tracks], [e.artists, v.artists]]) {
+      for (const [k, p] of Object.entries(src)) { const q = dst[k] || (dst[k] = [0, 0]); q[0] += p[0]; q[1] += p[1]; }
+    }
+  }
+  return o;
 }
+const statsEmpty = (x) => !x.appMs && !x.listenMs && !x.plays && !Object.keys(x.tracks).length;
+// The saved stats (plus anything counted but not saved yet). If the file can't be read right
+// now, counting goes on regardless; the counts are added to the file and it's read again later.
+async function loadStats() {
+  STATS.appT = performance.now();
+  try {
+    const f = sanitizeStats(await getJSON('/stats', { signal: AbortSignal.timeout(SAVE_TIMEOUT) }));
+    STATS.d = STATS.add ? statsMerge(f, STATS.add) : f;
+    STATS.loaded = true;
+  } catch {
+    if (!STATS.d) STATS.d = statsMerge(statsBlank(), STATS.add || statsBlank());
+  }
+}
+// After signing in (or out): counting starts over for that account.
+function statsStart() { STATS.d = null; STATS.add = statsBlank(); STATS.loaded = false; STATS.cur = null; }
 // Keeps the file small: the most-listened entries and the last 400 days.
 function pruneStats(d) {
   const trim = (obj, max, ms = (v) => v.ms) => { const k = Object.keys(obj); if (k.length <= max) return; k.sort((a, b) => ms(obj[b]) - ms(obj[a])).slice(max).forEach((x) => delete obj[x]); };
@@ -2684,50 +2734,60 @@ function statsAppTick() {
   const now = performance.now(), dt = now - STATS.appT;
   STATS.appT = now;
   // ticks are 30 s apart; a bigger gap means the PC slept, which isn't time in the app
-  if (STATS.d && dt > 0 && dt < 120000) { STATS.d.appMs += dt; STATS.dirty = true; }
+  if (STATS.d && STATS.add && dt > 0 && dt < 120000) { STATS.d.appMs += dt; STATS.add.appMs += dt; }
 }
 // Listening time from <audio>'s own progress events (~4 per second while playing). A play counts
 // once you've heard 30 s of a song (or half of a shorter one).
 function statsListen() {
   const now = performance.now(), dt = now - STATS.lt;
   STATS.lt = now;
-  const d = STATS.d, t = S.current;
-  if (!d || !t || !t.id || audio.paused || seekDrag != null || dt <= 0 || dt > 3000) return;
+  const t = S.current;
+  if (!STATS.d || !STATS.add || !t || !t.id || audio.paused || seekDrag != null || dt <= 0 || dt > 3000) return;
   if (!STATS.cur || STATS.cur.load !== P.loadId || STATS.cur.id !== t.id) STATS.cur = { load: P.loadId, id: t.id, ms: 0, counted: false };
-  const key = String(t.id), uid = t.user && t.user.id ? String(t.user.id) : '';
-  const tr = d.tracks[key] || (d.tracks[key] = { n: 0, ms: 0, t: '', a: '', u: '', art: '' });
-  tr.ms += dt; tr.t = String(t.title || '').slice(0, 200); tr.a = tArtist(t).slice(0, 100); tr.u = uid;
-  tr.art = typeof t.artwork_url === 'string' ? t.artwork_url.slice(0, 400) : '';
-  let ar = null;
-  if (uid) {
-    ar = d.artists[uid] || (d.artists[uid] = { n: 0, ms: 0, name: '', av: '' });
-    ar.ms += dt; ar.name = String((t.user && t.user.username) || tr.a).slice(0, 100);
-    ar.av = typeof t.user.avatar_url === 'string' ? t.user.avatar_url.slice(0, 400) : '';
-  }
-  d.listenMs += dt;
-  const today = new Date(), day = dayKey(today), Y = String(today.getFullYear());
-  d.days[day] = (d.days[day] || 0) + dt;
-  const yr = d.years[Y] || (d.years[Y] = { from: Date.now(), ms: 0, plays: 0, tracks: {}, artists: {} });
-  const yt = yr.tracks[key] || (yr.tracks[key] = [0, 0]), ya = uid ? yr.artists[uid] || (yr.artists[uid] = [0, 0]) : null;
-  yr.ms += dt; yt[1] += dt; if (ya) ya[1] += dt;
   STATS.cur.ms += dt;
-  const need = Math.min(30000, (tDur(t) || 60000) / 2);
-  if (!STATS.cur.counted && STATS.cur.ms >= need) { STATS.cur.counted = true; tr.n++; d.plays++; if (ar) ar.n++; yr.plays++; yt[0]++; if (ya) ya[0]++; }
-  STATS.dirty = true;
+  const play = !STATS.cur.counted && STATS.cur.ms >= Math.min(30000, (tDur(t) || 60000) / 2);
+  if (play) STATS.cur.counted = true;
+  const key = String(t.id), uid = t.user && t.user.id ? String(t.user.id) : '';
+  const title = String(t.title || '').slice(0, 200), artist = tArtist(t).slice(0, 100);
+  const art = typeof t.artwork_url === 'string' ? t.artwork_url.slice(0, 400) : '';
+  const uname = uid ? String(t.user.username || artist).slice(0, 100) : '', av = uid && typeof t.user.avatar_url === 'string' ? t.user.avatar_url.slice(0, 400) : '';
+  const today = new Date(), day = dayKey(today), Y = String(today.getFullYear()), nowMs = Date.now();
+  // the same counts go into what Settings shows and into what the next save sends
+  for (const d of [STATS.d, STATS.add]) {
+    const tr = d.tracks[key] || (d.tracks[key] = { n: 0, ms: 0, t: '', a: '', u: '', art: '' });
+    tr.ms += dt; tr.t = title; tr.a = artist; tr.u = uid; tr.art = art;
+    const ar = uid ? d.artists[uid] || (d.artists[uid] = { n: 0, ms: 0, name: '', av: '' }) : null;
+    if (ar) { ar.ms += dt; ar.name = uname; ar.av = av; }
+    d.listenMs += dt;
+    d.days[day] = (d.days[day] || 0) + dt;
+    const yr = d.years[Y] || (d.years[Y] = { from: nowMs, ms: 0, plays: 0, tracks: {}, artists: {} });
+    const yt = yr.tracks[key] || (yr.tracks[key] = [0, 0]), ya = ar ? yr.artists[uid] || (yr.artists[uid] = [0, 0]) : null;
+    yr.ms += dt; yt[1] += dt; if (ya) ya[1] += dt;
+    if (play) { tr.n++; d.plays++; if (ar) ar.n++; yr.plays++; yt[0]++; if (ya) ya[0]++; }
+  }
 }
 onAudio('timeupdate', statsListen);
 // repeat-one restarts the same load: that's a new play
 onAudio('seeked', () => { if (STATS.cur && audio.currentTime < 1) STATS.cur = null; });
-function saveStats() {
-  if (!STATS.d || !STATS.dirty) return Promise.resolve();
-  if (STATS.saving) return STATS.saving;
-  pruneStats(STATS.d);
-  STATS.dirty = false;
-  STATS.saving = fetch('/stats', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(STATS.d), keepalive: true })
-    .then((r) => { if (!r.ok) STATS.dirty = true; })
-    .catch(() => { STATS.dirty = true; })
-    .finally(() => { STATS.saving = null; });
-  return STATS.saving;
+// Sends what was counted since the last save; the app adds it to the file. If that fails, or
+// gets no answer within 10 s, the counts are kept for the next try: one request that never
+// returns must not stop every save after it. `final` is the save as Cloudwave closes: it doesn't
+// wait for one still under way, and uses keepalive so it survives the page closing (Chromium
+// refuses keepalive requests over 64 KB in all, the last song's included).
+const SAVE_TIMEOUT = 10000;
+function saveStats(final = false) {
+  if (STATS.saving && !final) return STATS.saving;
+  const x = STATS.add;
+  if (!STATS.d || !x || statsEmpty(x)) return STATS.saving || Promise.resolve();
+  STATS.add = statsBlank();
+  const body = JSON.stringify(x);
+  const p = fetch('/stats/add', { method: 'POST', headers: { 'content-type': 'application/json' }, body, keepalive: final && body.length < 48000, signal: AbortSignal.timeout(SAVE_TIMEOUT) })
+    .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); })
+    .then(() => { pruneStats(STATS.d); if (!STATS.loaded) return loadStats(); },
+      () => { if (STATS.add) statsMerge(STATS.add, x); })
+    .finally(() => { if (STATS.saving === p) STATS.saving = null; });
+  STATS.saving = p;
+  return p;
 }
 setInterval(statsAppTick, 30000);
 setInterval(saveStats, 60000);
@@ -2791,6 +2851,10 @@ function paintVolume() {
 // Router + views
 // =============================================================================================
 let viewTok = 0;
+// Undo for what a page sets up that would outlive its elements: an IntersectionObserver rooted
+// at #view is kept alive by #view itself, and with it the old page's whole list. Run on leaving.
+const viewCleanup = [];
+const onViewLeave = (fn) => viewCleanup.push(fn);
 function go(route, autoplay = false, push = true) {
   if (push) {
     const cur = S.history[S.hpos];
@@ -2804,6 +2868,7 @@ function navBtns() { $('#nav-back').disabled = S.hpos <= 0; $('#nav-fwd').disabl
 async function render() {
   const tok = ++viewTok;
   const el = $('#view');
+  for (const f of viewCleanup.splice(0)) { try { f(); } catch { /* already gone */ } }
   el.replaceChildren();
   el.scrollTop = 0;
   navBtns();
@@ -2876,6 +2941,7 @@ function trackList(tracks, ctx, loader, cols = {}, onPlay = null) {
   renderMore();
   if (!tracks.length && !loader) body.append(h('div', { class: 'empty' }, h('p', { text: 'No tracks here yet.' })));
   const io = new IntersectionObserver(async (es) => {
+    if (!sentinel.isConnected) { io.disconnect(); return; }
     if (!es.some((e) => e.isIntersecting) || loading) return;
     if (rendered < tracks.length) { renderMore(); io.unobserve(sentinel); io.observe(sentinel); return; }
     if (!loader) { sentinel.replaceChildren(); return; }
@@ -2891,6 +2957,7 @@ function trackList(tracks, ctx, loader, cols = {}, onPlay = null) {
     if (sentinel.isConnected) { io.unobserve(sentinel); io.observe(sentinel); }
   }, { root: $('#view'), rootMargin: '800px' });
   io.observe(sentinel);
+  onViewLeave(() => io.disconnect());
   return wrap;
 }
 function spinnerBox() { return h('div', { class: 'loadmore' }, h('div', { class: 'spinner' })); }
@@ -2976,6 +3043,7 @@ function cardGrid(first, more, mk) {
   if (!more) return wrap;
   let loading = false;
   const io = new IntersectionObserver(async (es) => {
+    if (!sentinel.isConnected) { io.disconnect(); return; }
     if (!es.some((e) => e.isIntersecting) || loading) return;
     loading = true;
     sentinel.replaceChildren(h('div', { class: 'spinner' }));
@@ -2989,6 +3057,7 @@ function cardGrid(first, more, mk) {
     if (sentinel.isConnected) { io.unobserve(sentinel); io.observe(sentinel); }
   }, { root: $('#view'), rootMargin: '800px' });
   io.observe(sentinel);
+  onViewLeave(() => io.disconnect());
   return wrap;
 }
 // Who you follow (ids) for the Follow buttons. Walks every page (SoundCloud pages this list),
@@ -4314,7 +4383,7 @@ function accountTab(body) {
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Rated songs' }), h('span', { text: [5, 4, 3, 2, 1].map((n) => `${n}★ ${ratedIds(n).length}`).join(' · ') + ` · ${TOP_NAME} ${ratedIds(TOP).length}` }))),
     h('h4', { text: 'Session' }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Sign out' }), h('span', { text: 'Deletes the encrypted session and wipes the sign-in browser profile.' })),
-      h('button', { class: 'btn danger', onclick: async () => { await saveStats(); STATS.d = null; try { await post('/logout', {}); } catch { /* ignore */ } sendIpc('purge-login'); audio.pause(); closeModal(); S.me = null; showGate('Signed out. Restart Cloudwave to sign in with a different account.'); } }, 'Sign out')),
+      h('button', { class: 'btn danger', onclick: async () => { await saveLast(); await saveStats(); statsStart(); try { await post('/logout', {}); } catch { /* ignore */ } sendIpc('purge-login'); audio.pause(); closeModal(); S.me = null; showGate('Signed out. Restart Cloudwave to sign in with a different account.'); } }, 'Sign out')),
   );
   $$('.acc-av', body).forEach((i) => { i.style.cssText = 'width:56px;height:56px;border-radius:50%'; });
 }
@@ -4695,8 +4764,10 @@ function statsSection() {
       h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Reset stats' }), h('span', { text: 'Starts counting from zero. Your ratings, likes and playlists aren’t touched.' })),
         h('button', { class: 'btn small', onclick: async () => {
           if (!(await confirmDialog('Reset your stats?', 'Time in Cloudwave, listening time, plays and your top songs and artists go back to zero. This can’t be undone.', 'Reset', true))) return;
-          STATS.d = statsBlank(); STATS.cur = null; STATS.dirty = true;
           await saveStats();
+          const fresh = statsBlank();
+          try { await post('/stats', fresh); } catch (e) { return toast('Couldn’t reset your stats: ' + e.message, true); }
+          STATS.d = fresh; STATS.add = statsBlank(); STATS.loaded = true; STATS.cur = null;
           paint();
           toast('Stats reset');
         } }, 'Reset')));
@@ -4867,13 +4938,15 @@ function showUpdate(info) {
       finished = true;
       bar.style.width = '100%';
       status.textContent = `${info.latest} installed. Restarting Cloudwave…`;
-      saveLast(); // so the song you're on comes back after the restart
       UPD.onRestartFail = () => {
         busy = false;
         status.textContent = `${info.latest} is installed. Close and reopen Cloudwave to start using it.`;
         later.disabled = false; later.textContent = 'Close';
       };
-      setTimeout(() => sendIpc('update-restart'), 700);
+      // save the song you're on and your stats first (as "Exit" does), so the restart loses nothing
+      statsAppTick();
+      await Promise.all([saveUntilClose(), new Promise((r) => setTimeout(r, 700))]);
+      sendIpc('update-restart');
     } catch (e) {
       clearInterval(tick);
       busy = false; now.disabled = false; later.disabled = false;
@@ -4942,9 +5015,13 @@ window.cw = {
     if (!S.set.trayTipSeen) { S.set.trayTipSeen = true; saveSettings(); sendIpc('tray-tip'); }
   },
 };
+// The song you're on and the stats, before Cloudwave closes or restarts (waits 1.5 s at most).
+function saveUntilClose() {
+  return Promise.race([Promise.all([saveLast(true), saveStats(true)]), new Promise((r) => setTimeout(r, 1500))]);
+}
 async function quitApp() {
-  saveLast(); statsAppTick();
-  await Promise.race([saveStats(), new Promise((r) => setTimeout(r, 1500))]);
+  statsAppTick();
+  await saveUntilClose();
   sendIpc('quit');
 }
 function setFocused(f) {
@@ -4961,6 +5038,7 @@ async function startApp(me) {
   if (me.avatar_url) av.src = artUrl(me.avatar_url, 'large');
   $('#username').textContent = me.username || '';
   paintLikes();
+  statsStart();
   STATS.ready = loadStats();
   await loadRatings();
   loadLiked();
@@ -4969,8 +5047,8 @@ async function startApp(me) {
   applyUsage();
   loadReposts();
   loadPlaylists();
-  const last = store.get('cw.last', null);
-  if (last && last.t && last.t.id && !S.current) {
+  const last = await loadLast();
+  if (last && !S.current) {
     S.current = last.t;
     S.queue = { name: last.q || '', route: null, tracks: [last.t], order: [0], pos: 0 };
     $('#np-ctx').textContent = last.q || 'Last session';
@@ -4996,9 +5074,9 @@ function wire() {
   // stats are saved first (briefly: closing never waits more than 1.5 s for it); with the tray on
   // the window just hides, so there's nothing to wait for
   $('#win-close').onclick = async () => {
-    saveLast(); statsAppTick();
-    if (trayOn()) { saveStats(); sendIpc('close'); return; }
-    await Promise.race([saveStats(), new Promise((r) => setTimeout(r, 1500))]);
+    statsAppTick();
+    if (trayOn()) { saveLast(); saveStats(); sendIpc('close'); return; }
+    await saveUntilClose();
     sendIpc('close');
   };
 
@@ -5080,7 +5158,7 @@ function wire() {
   document.addEventListener('contextmenu', (e) => { if (!e.target.closest('input, textarea')) e.preventDefault(); });
   $('#view').addEventListener('scroll', closeMenu, { passive: true });
   document.addEventListener('keydown', onKey);
-  window.addEventListener('beforeunload', () => { saveLast(); statsAppTick(); saveStats(); });
+  window.addEventListener('beforeunload', () => { statsAppTick(); saveLast(true); saveStats(true); });
   setInterval(() => { if (!audio.paused) saveLast(); }, 15000);
 }
 let immersiveFs = false;
