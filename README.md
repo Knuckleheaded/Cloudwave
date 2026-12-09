@@ -36,6 +36,7 @@
 - **Volume leveling** so quiet and loud uploads play at about the same loudness (optional)
 - **Speed and reverb**: 0.5×–1.5×, keep pitch or not, and a **Slowed + reverb** preset
 - **Autoplay**: when your playlist or queue ends, similar songs keep playing, like SoundCloud's autoplay station
+- **Track stations**: right-click any song → **Go to station** for a page of songs like it, picked by SoundCloud
 - **Timed comments** under the progress bar that pop up as the song reaches them (or only when you hover them); press **C** to comment at the current moment
 - **Your stats** in Settings → Account: hours in Cloudwave, listening time, most played songs and artists (kept on your PC)
 - **Cloudwave Wrapped**: your year in music (minutes, day-by-day calendar, top artist, top songs) in your theme's

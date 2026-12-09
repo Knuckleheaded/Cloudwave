@@ -2889,6 +2889,7 @@ function paintVolume() {
 // Router + views
 // =============================================================================================
 let viewTok = 0;
+let searchTyping = false; // the next search render comes from typing in the box (refining a search)
 // Undo for what a page sets up that would outlive its elements: an IntersectionObserver rooted
 // at #view is kept alive by #view itself, and with it the old page's whole list. Run on leaving.
 const viewCleanup = [];
@@ -3339,6 +3340,39 @@ const VIEWS = {
     maybeAutoplay(tracks, ctx);
   },
 
+  // A track station: songs like one song, picked by SoundCloud (the same list as its "Station" button)
+  async station(el, tok, v) {
+    el.append(spinnerBox());
+    const id = Number(v.id);
+    if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Unknown station');
+    const [seedArr, st] = await Promise.all([
+      api('/tracks?ids=' + id).catch(() => []),
+      api(`/stations/soundcloud:track-stations:${id}/tracks?limit=50`),
+    ]);
+    if (!alive(tok)) return;
+    const seed = (Array.isArray(seedArr) ? seedArr : []).find(isTrack) || null;
+    const seen = new Set();
+    const list = ((st && st.collection) || []).map((x) => (x && x.track ? x.track : x))
+      .filter((x) => x && Number.isSafeInteger(Number(x.id)) && Number(x.id) > 0 && !seen.has(Number(x.id)) && seen.add(Number(x.id)));
+    const tracks = await hydrate(list);
+    if (!alive(tok)) return;
+    if (seed && !seen.has(id)) tracks.unshift(seed); // like soundcloud.com, the station starts with its song
+    const name = seed ? seed.title : 'Track station';
+    const ctx = { name: 'Station: ' + name, route: v };
+    const art = tArt(seed || tracks[0], 't500x500');
+    // the song is the title; this names whose it is, like a playlist's owner
+    const based = seed ? ['Based on ', seed.user ? h('b', { class: 'linky', text: tArtist(seed), onclick: () => go({ v: 'user', id: seed.user.id }) }) : h('b', { text: tArtist(seed) })] : [];
+    const extra = [];
+    if (tracks.length) extra.push(h('button', { class: 'iconbtn', title: 'Add all songs to a playlist', onclick: () => addToPlaylistDialog(tracks) }, ic('plus-c')));
+    extra.push(h('button', { class: 'iconbtn', title: 'Open on SoundCloud', onclick: () => sendIpc(`open:https://soundcloud.com/discover/sets/track-stations:${id}`) }, ic('ext')));
+    el.replaceChildren(
+      heroEl({ art, type: [ic('station'), ' Track station'], title: name, sub: [...based, `${seed ? '• ' : ''}${tracks.length} songs, ${fmtTotal(tracks)}`] }),
+      actionsEl(tracks, ctx, extra),
+      tracks.length ? trackList(tracks, ctx, null, { date: 'Released' })
+        : h('div', { class: 'empty' }, ic('station'), h('h3', { text: 'No station for this song yet' }), h('p', { text: 'SoundCloud hasn’t found similar songs for it.' })));
+    maybeAutoplay(tracks, ctx);
+  },
+
   async user(el, tok, v) {
     el.append(spinnerBox());
     const id = Number(v.id);
@@ -3449,6 +3483,11 @@ const VIEWS = {
 
   async search(el, tok, v) {
     const q = (v.q || '').trim();
+    const typing = searchTyping;
+    searchTyping = false;
+    // Back/Forward to a search: the box shows that search again (not while you're typing in it)
+    const sbox = $('#search');
+    if (document.activeElement !== sbox && sbox.value !== (v.q || '')) sbox.value = v.q || '';
     const pad = h('div', { class: 'view-pad' });
     el.append(pad);
     if (!q) {
@@ -3459,6 +3498,9 @@ const VIEWS = {
       return;
     }
     const recent = (store.get('cw.recent', []) || []).filter((r) => r !== q);
+    // typed on from the last one ("hate m" → "hate me love me", or back over a typo): replace it,
+    // so half-typed searches don't fill "Recent searches"
+    if (typing && recent[0] && (q.startsWith(recent[0]) || recent[0].startsWith(q))) recent.shift();
     recent.unshift(q);
     store.set('cw.recent', recent.slice(0, 10));
     const tab = SEARCH_TABS.some(([k]) => k === v.tab) ? v.tab : 'all';
@@ -3725,6 +3767,7 @@ function trackMenu(e, t, list) {
     !repostBlock(t) ? item('repost', isReposted(t) ? 'Remove repost' : 'Repost', () => toggleRepost(t)) : null,
     h('div', { class: 'ctx-stars' }, starsEl(() => ratingOf(t), (n) => { closeMenu(); rate(t, n); }, '', t.id)),
     h('hr'),
+    item('station', 'Go to station', () => go({ v: 'station', id: Number(t.id) })),
     t.user ? item('user', 'Go to artist', () => go({ v: 'user', id: t.user.id })) : null,
     t.permalink_url ? item('ext', 'Open on SoundCloud', () => sendIpc('open:' + t.permalink_url)) : null,
     t.permalink_url ? item('link', 'Copy link', () => navigator.clipboard.writeText(t.permalink_url).then(() => toast('Link copied'), () => toast('Clipboard unavailable', true))) : null,
@@ -5307,7 +5350,17 @@ function wire() {
   $('#sb-lib').onclick = toggleLibrary;
   setupLibraryGrip();
   new ResizeObserver(() => fitLayout()).observe(document.body); // window size and UI scale changes
-  const doSearch = debounce((q) => { if (!S.me) return; if (S.route.v === 'search') go({ v: 'search', q, tab: S.route.tab }, false, false); else go({ v: 'search', q }); }, 350);
+  const doSearch = debounce((q) => {
+    if (!S.me) return;
+    if (S.route.v !== 'search') { go({ v: 'search', q }); return; }
+    if ((S.route.q || '') === q) return; // Enter right after the search already ran
+    // Typing refines the search you're on: this history entry follows it (one entry, not one per
+    // pause), and pages opened from the old query are dropped, so Back shows what you searched.
+    const r = { v: 'search', q, tab: S.route.tab };
+    if (S.hpos >= 0) { S.history[S.hpos] = r; S.history.length = S.hpos + 1; }
+    searchTyping = true;
+    go(r, false, false);
+  }, 350);
   $('#search').addEventListener('input', (e) => doSearch(e.target.value.slice(0, 200)));
   $('#search').addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(e.target.value.slice(0, 200)); });
   $('#open-settings').onclick = () => openSettings();
