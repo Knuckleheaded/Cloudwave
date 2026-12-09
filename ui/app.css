@@ -806,6 +806,26 @@ textarea.field { height: 130px; padding: 10px 12px; width: 100%; resize: vertica
 .tr .rowmore:hover { background: var(--bg-4); color: var(--fg); }
 .tr.head .dur { justify-content: flex-end; }
 
+/* "Recommended" under your own playlists and Liked Songs */
+.recs-mark { height: 1px; }
+.recs { padding: 0 18px 40px; container-type: inline-size; }
+.recs-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; padding: 10px 12px 12px; }
+.recs-head .shelf-titles h2 { font-size: 22px; }
+.recs-none { padding: 6px 12px; }
+.tr.rec { grid-template-columns: 42px minmax(0, 4fr) minmax(120px, 2fr) auto; }
+.tr.rec .rec-art { position: relative; width: 42px; height: 42px; padding: 0; border-radius: 6px; overflow: hidden; background: var(--bg-4); }
+.tr.rec .rec-art img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.tr.rec .rec-play, .tr.rec .rec-eq { position: absolute; inset: 0; display: none; place-items: center; background: rgb(0 0 0 / .5); color: #fff; }
+.tr.rec .rec-play .ic { width: 18px; height: 18px; }
+.tr.rec .rec-eq .eqbars { display: flex; }
+.tr.rec.playing .rec-eq { display: grid; }
+.tr.rec:hover .rec-play { display: grid; }
+.tr.rec:hover .rec-eq { display: none; }
+.tr.rec .rec-add { min-width: 64px; }
+@container (max-width: 659px) {
+  .tr.rec { grid-template-columns: 42px minmax(0, 1fr) auto; }
+}
+
 /* sidebar "+ new playlist" */
 /* library folders */
 .sb-folder .folder-art { background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 35%, var(--bg-4)), color-mix(in srgb, var(--accent-2) 30%, var(--bg-4))); color: var(--fg); }

@@ -1,6 +1,6 @@
 [package]
 name = "cloudwave"
-version = "1.5.14"
+version = "1.5.15"
 edition = "2021"
 description = "A fancy desktop SoundCloud client"
 license = "MIT"

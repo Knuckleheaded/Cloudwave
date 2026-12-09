@@ -3004,6 +3004,121 @@ function trackList(tracks, ctx, loader, cols = {}, onPlay = null) {
   }, { root: $('#view'), rootMargin: '800px' });
   io.observe(sentinel);
   onViewLeave(() => io.disconnect());
+  // a song just added from Recommended: at the end (a playlist) or the top (Liked Songs, newest first)
+  wrap.addTrack = (t, top) => {
+    if (top) {
+      tracks.unshift(t);
+      body.prepend(trackRow(t, 0, list));
+      rendered++;
+      $$('.tr .n', body).forEach((n, i) => { n.textContent = String(i + 1); });
+    } else {
+      tracks.push(t);
+      if (rendered === tracks.length - 1) { body.append(trackRow(t, rendered, list)); rendered++; }
+    }
+    $$(':scope > .empty', body).forEach((x) => x.remove());
+    markPlaying();
+  };
+  return wrap;
+}
+// "Recommended" under your own playlist or Liked Songs, like Spotify's: songs related to a few of
+// the list's songs (the newest ones plus a couple at random), taking turns between them, each with
+// an Add button. Nothing loads until you scroll near it; Refresh shows songs not offered yet.
+const REC_SHOW = 10;
+function recommendSection({ sub, seedList, has, add, ctx }) {
+  const rows = h('div');
+  const refresh = h('button', { class: 'btn small', text: 'Refresh', title: 'Show other songs' });
+  const box = h('section', { class: 'recs' },
+    h('div', { class: 'recs-head' }, h('div', { class: 'shelf-titles' }, h('h2', { text: 'Recommended' }), h('span', { text: sub })), refresh),
+    rows);
+  box.hidden = true; // until there's something to show
+  const offered = new Set(), usedSeeds = new Set();
+  let pool = [], shown = [];
+  const list = { tracks: shown, ctx };
+  const pickSeeds = () => {
+    const all = seedList().filter((t) => t && Number(t.id) > 0 && !usedSeeds.has(Number(t.id)));
+    const out = all.slice(0, 3), rest = all.slice(3);
+    while (out.length < 5 && rest.length) out.push(rest.splice((Math.random() * rest.length) | 0, 1)[0]);
+    out.forEach((t) => usedSeeds.add(Number(t.id)));
+    return out;
+  };
+  const fetchMore = async () => {
+    const seeds = pickSeeds();
+    if (!seeds.length) return false;
+    const lists = await Promise.all(seeds.map((t) => api(`/tracks/${Number(t.id)}/related?limit=20`)
+      .then((d) => ((d && d.collection) || []).map((x) => (x && x.track ? x.track : x))).catch(() => [])));
+    const mixed = [];
+    for (let i = 0; lists.some((l) => i < l.length); i++) for (const l of lists) if (l[i]) mixed.push(l[i]);
+    const ids = mixed.filter((x) => x && Number.isSafeInteger(Number(x.id)) && Number(x.id) > 0 && !offered.has(Number(x.id)) && !has(Number(x.id)) && offered.add(Number(x.id)));
+    pool.push(...(await hydrate(ids)).filter((t) => t.policy !== 'BLOCK' && !drmOnly(t)));
+    return true;
+  };
+  const play = (t) => playFrom(shown.slice(), shown.indexOf(t), ctx);
+  const row = (t) => {
+    const r = h('div', { class: 'tr rec', dataset: { tid: String(Number(t.id)) } });
+    const addBtn = h('button', { class: 'btn small rec-add', text: 'Add', title: 'Add' + (sub.includes('Liked') ? ' to Liked Songs' : ' to this playlist') });
+    addBtn.onclick = async (e) => {
+      e.stopPropagation();
+      addBtn.disabled = true;
+      try { await add(t); } catch (err) { addBtn.disabled = false; toast('Couldn’t add: ' + err.message, true); return; }
+      const k = shown.indexOf(t);
+      if (k >= 0) shown.splice(k, 1);
+      r.remove();
+      fill();
+    };
+    r.append(
+      h('button', { class: 'rec-art', title: 'Play', onclick: (e) => { e.stopPropagation(); play(t); } },
+        imgEl(tArt(t, 'large')), h('span', { class: 'rec-play' }, ic('play')), h('span', { class: 'rec-eq' }, h('span', { class: 'eqbars' }, h('i'), h('i'), h('i'), h('i')))),
+      h('div', { class: 'tmeta' }, h('div', { class: 'title' }, h('span', { text: t.title })), h('div', { class: 'artist', text: tArtist(t), onclick: (e) => { e.stopPropagation(); if (t.user) go({ v: 'user', id: t.user.id }); } })),
+      h('div', { class: 'col c-album linky', text: t.user ? t.user.username : '', onclick: (e) => { e.stopPropagation(); if (t.user) go({ v: 'user', id: t.user.id }); } }),
+      addBtn);
+    r.addEventListener('dblclick', () => play(t));
+    r.addEventListener('click', () => { $$('.tr.selected').forEach((x) => x.classList.remove('selected')); r.classList.add('selected'); });
+    r.addEventListener('contextmenu', (e) => trackMenu(e, t, list));
+    return r;
+  };
+  // keeps REC_SHOW rows showing, fetching more when the pool runs dry; one run at a time
+  let busy = null, again = false;
+  const fill = () => {
+    if (busy) { again = true; return busy; }
+    busy = (async () => {
+      do {
+        again = false;
+        while (shown.length < REC_SHOW && box.isConnected) {
+          pool = pool.filter((t) => !has(Number(t.id)));
+          if (!pool.length) {
+            if (!shown.length) rows.replaceChildren(spinnerBox());
+            if (!(await fetchMore())) break;
+            continue;
+          }
+          if (!shown.length) rows.replaceChildren();
+          const t = pool.shift();
+          shown.push(t);
+          rows.append(row(t));
+        }
+      } while (again);
+      if (!shown.length) rows.replaceChildren(h('p', { class: 'help recs-none', text: offered.size ? 'No more recommendations right now.' : 'No recommendations for these songs yet.' }));
+      if (offered.size) box.hidden = false; // never shown if SoundCloud had nothing at all
+      refresh.disabled = !pool.length && usedSeeds.size >= seedList().length;
+      markPlaying();
+    })().catch(() => { if (!shown.length) rows.replaceChildren(); }).finally(() => { busy = null; });
+    return busy;
+  };
+  refresh.onclick = async () => {
+    if (busy) return;
+    shown.length = 0; // the old ones stay offered, so they don't come back
+    rows.replaceChildren(spinnerBox());
+    await fill();
+  };
+  const io = new IntersectionObserver((es) => {
+    if (!es.some((e) => e.isIntersecting)) return;
+    io.disconnect();
+    fill();
+  }, { root: $('#view'), rootMargin: '600px' });
+  // box.hidden has no size for the observer, so watch a 1px marker in its place
+  const mark = h('div', { class: 'recs-mark' });
+  const wrap = h('div', null, mark, box);
+  io.observe(mark);
+  onViewLeave(() => io.disconnect());
   return wrap;
 }
 function spinnerBox() { return h('div', { class: 'loadmore' }, h('div', { class: 'spinner' })); }
@@ -3234,10 +3349,28 @@ const VIEWS = {
     el.append(spinnerBox());
     const first = (await more()) || [];
     if (!alive(tok)) return;
+    const count = h('span', { text: ` • ${fmtCount(S.me.likes_count || first.length)} songs` });
+    const list = trackList(first, ctx, more, { date: 'Date added' });
+    const recs = first.length ? recommendSection({
+      sub: 'Based on your Liked Songs', ctx: { name: 'Recommended for Liked Songs', route: ctx.route },
+      seedList: () => first, has: (id) => S.liked.has(id),
+      add: async (t) => {
+        if (S.liked.has(t.id)) return;
+        await api(`/users/${S.me.id}/track_likes/${Number(t.id)}`, 'PUT');
+        S.liked.add(t.id);
+        if (S.me.likes_count) S.me.likes_count++;
+        paintLikes();
+        t._added = new Date().toISOString();
+        list.addTrack(t, true);
+        count.textContent = ` • ${fmtCount(S.me.likes_count || first.length)} songs`;
+        toast(`Added “${t.title}” to Liked Songs`);
+      },
+    }) : null;
     el.replaceChildren(
-      heroEl({ artNode: h('div', { class: 'hero-art liked-art' }, ic('heart')), type: 'Playlist', title: 'Liked Songs', sub: [imgEl(artUrl(S.me.avatar_url, 'large'), 'av'), h('b', { text: S.me.username }), ` • ${fmtCount(S.me.likes_count || first.length)} songs`] }),
+      heroEl({ artNode: h('div', { class: 'hero-art liked-art' }, ic('heart')), type: 'Playlist', title: 'Liked Songs', sub: [imgEl(artUrl(S.me.avatar_url, 'large'), 'av'), h('b', { text: S.me.username }), count] }),
       actionsEl(first, ctx),
-      trackList(first, ctx, more, { date: 'Date added' }));
+      list);
+    if (recs) el.append(recs);
     $$('.hero-sub .av', el).forEach((i) => { i.style.cssText = 'width:24px;height:24px;border-radius:50%'; });
     maybeAutoplay(first, ctx);
   },
@@ -3332,11 +3465,28 @@ const VIEWS = {
     if (tracks.length) extra.push(h('button', { class: 'iconbtn', title: 'Add all songs to another playlist', onclick: () => addToPlaylistDialog(tracks) }, ic('plus-c')));
     if (p.permalink_url) extra.push(h('button', { class: 'iconbtn', title: 'Open on SoundCloud', onclick: () => sendIpc('open:' + p.permalink_url) }, ic('ext')));
     const owner = p.user ? h('b', { class: 'linky', text: p.user.username || 'SoundCloud', onclick: () => go({ v: 'user', id: p.user.id }) }) : h('b', { text: 'SoundCloud' });
+    const countText = () => ` • ${tracks.length} songs, ${fmtTotal(tracks)}`;
+    const count = h('span', { text: countText() });
+    const list = tracks.length || !mine ? trackList(tracks, ctx, null, { date: 'Released' }) : null;
+    const ids = new Set(tracks.map((t) => Number(t.id)));
+    const recs = mine && tracks.length ? recommendSection({
+      sub: 'Based on what’s in this playlist', ctx: { name: `Recommended for “${p.title || 'Playlist'}”`, route: v },
+      seedList: () => tracks.slice().reverse(), has: (id) => ids.has(id),
+      add: async (t) => {
+        const r = await post('/pl/add', { id: Number(p.id), tracks: [Number(t.id)] });
+        ids.add(Number(t.id));
+        if (r && typeof r.count === 'number') { p.track_count = r.count; const sp = S.playlists.find((x) => Number(x.id) === Number(p.id)); if (sp) sp.track_count = r.count; }
+        if (r && r.added === 0) { toast(`Already in “${p.title}”`); return; }
+        list.addTrack(t);
+        count.textContent = countText();
+        toast(`Added “${t.title}” to “${p.title}”`);
+      },
+    }) : null;
     el.replaceChildren(
-      heroEl({ art, type, title: p.title || 'Untitled', sub: [owner, ` • ${tracks.length} songs, ${fmtTotal(tracks)}`], editArt: mine ? (btn) => editPlaylistPhoto(p, btn) : null }),
+      heroEl({ art, type, title: p.title || 'Untitled', sub: [owner, count], editArt: mine ? (btn) => editPlaylistPhoto(p, btn) : null }),
       actionsEl(tracks, ctx, extra),
-      tracks.length || !mine ? trackList(tracks, ctx, null, { date: 'Released' })
-        : h('div', { class: 'empty' }, ic('queue'), h('h3', { text: 'This playlist is empty' }), h('p', { text: 'Right-click any song (or use its ⋯ button) and pick “Add to playlist”.' })));
+      list || h('div', { class: 'empty' }, ic('queue'), h('h3', { text: 'This playlist is empty' }), h('p', { text: 'Right-click any song (or use its ⋯ button) and pick “Add to playlist”.' })));
+    if (recs) el.append(recs);
     maybeAutoplay(tracks, ctx);
   },
 
