@@ -146,15 +146,20 @@ body.maximized .rz { display: none; }
 /* ============================================================================================
    Title bar
    ============================================================================================ */
-#titlebar { display: grid; grid-template-columns: 1fr minmax(320px, 520px) 1fr; align-items: center; gap: 12px; padding: 0 0 0 14px; }
-.tb-left, .tb-right { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.tb-right { justify-content: flex-end; }
+/* The sides share the leftover space equally, so the search stays centred while there's room. They
+   never get narrower than their buttons: on a small window (snapped to half a 1080p screen) the
+   search gives way instead of sliding under the settings button. */
+#titlebar { display: flex; align-items: center; gap: 12px; padding: 0 0 0 14px; }
+.tb-left, .tb-right { flex: 1 1 0; display: flex; align-items: center; gap: 10px; }
+.tb-left { min-width: min-content; }
+.tb-right { min-width: max-content; justify-content: flex-end; }
+.tb-left > .brand, .tb-left > .navbtns { flex: none; }
 .brand { display: flex; align-items: center; gap: 8px; font-family: var(--font-display); font-weight: 800; letter-spacing: .2px; font-size: 15px; }
 .brand .logo { width: 26px; height: 26px; filter: drop-shadow(0 0 10px color-mix(in srgb, var(--accent) 55%, transparent)); }
 .brand-name { background: linear-gradient(90deg, var(--fg), color-mix(in srgb, var(--accent) 70%, var(--fg))); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .navbtns { display: flex; gap: 6px; margin-left: 10px; }
 /* SoundCloud plan badge(s); clipped rather than pushing the title bar wider on small windows */
-.plan { display: flex; gap: 6px; min-width: 0; overflow: hidden; }
+.plan { display: flex; gap: 6px; flex: 1 1 0; width: 0; min-width: 0; overflow: hidden; } /* width 0: takes only the room that's left */
 .plan[hidden], .plan-chip[hidden], .plan.tight .plan-left { display: none; }
 .plan-chip { display: flex; align-items: center; gap: 7px; flex: none; height: 28px; padding: 0 11px; border-radius: 999px; font-size: 12px; white-space: nowrap; color: var(--fg-dim);
   background: color-mix(in srgb, var(--accent) 12%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border)); transition: background .15s, color .15s; }
@@ -169,10 +174,10 @@ body.maximized .rz { display: none; }
 .round.sm { width: 28px; height: 28px; }
 .round.sm .ic { width: 16px; height: 16px; }
 .round:disabled { opacity: .35; pointer-events: none; }
-.tb-center { display: flex; gap: 8px; align-items: center; }
+.tb-center { display: flex; gap: 8px; align-items: center; flex: 0 1 520px; min-width: 200px; }
 .home-btn { width: 44px; height: 44px; background: var(--bg-2); border: 1px solid var(--border); }
 .home-btn .ic { width: 22px; height: 22px; }
-.searchbox { flex: 1; display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 14px; border-radius: 999px; background: var(--bg-2); border: 1px solid var(--border); color: var(--fg-dim); transition: border-color .2s, box-shadow .2s, background .2s; cursor: text; }
+.searchbox { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 14px; border-radius: 999px; background: var(--bg-2); border: 1px solid var(--border); color: var(--fg-dim); transition: border-color .2s, box-shadow .2s, background .2s; cursor: text; }
 .searchbox:hover { background: color-mix(in srgb, var(--bg-2) 70%, var(--bg-4)); }
 .searchbox:focus-within { border-color: color-mix(in srgb, var(--accent) 70%, transparent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 18%, transparent); color: var(--fg); }
 .searchbox input { flex: 1; min-width: 0; background: none; border: 0; outline: 0; font-size: 14.5px; }
@@ -380,6 +385,9 @@ body:not(.is-playing) .eqbars i { animation-play-state: paused; }
 .tr:hover .rcell .stars { opacity: 1; }
 .tag { font-size: 10px; font-weight: 800; letter-spacing: .5px; padding: 2px 5px; border-radius: 4px; background: var(--bg-4); color: var(--fg-dim); flex: none; }
 .tag.go { background: linear-gradient(90deg, #f50, #f0a); color: #fff; }
+.tag.drm { display: inline-flex; align-items: center; padding: 2px 4px; cursor: help; }
+.tag.drm .ic { width: 11px; height: 11px; }
+.tr.drm .tcell { opacity: .55; }
 .loadmore { height: 60px; display: grid; place-items: center; color: var(--fg-mute); }
 .spinner { width: 26px; height: 26px; border-radius: 50%; border: 3px solid var(--bg-4); border-top-color: var(--accent); animation: spin .8s linear infinite; }
 .empty { padding: 60px 30px; text-align: center; color: var(--fg-dim); }
@@ -775,15 +783,22 @@ textarea.field { height: 130px; padding: 10px 12px; width: 100%; resize: vertica
    Track row ⋯ button
    ============================================================================================ */
 .tr { grid-template-columns: 44px minmax(220px, 4fr) minmax(120px, 2fr) 120px 104px 86px; }
-/* a narrower main view (main-m / main-s, set by fitLayout) drops the date column, then the uploader too;
-   these must come after the rule above to win */
-body.main-m .tr { grid-template-columns: 44px minmax(220px, 4fr) minmax(120px, 2fr) 104px 86px; }
-body.main-m .tr .c-date { display: none; }
-body.main-s .tr { grid-template-columns: 44px minmax(140px, 4fr) 104px 86px; }
-body.main-s .tr .c-album, body.main-s .tr .c-date { display: none; }
-/* very narrow (the library opened by hand on a small window): the rating column goes too */
-body.main-xs .tr { grid-template-columns: 44px minmax(0, 1fr) 86px; }
-body.main-xs .tr > :nth-child(5) { display: none; }
+/* A narrower list drops the date column, then the uploader, then the rating, so the title keeps
+   room. It follows the list's own width (search shows a narrower list than a playlist does), and
+   these must come after the rule above to win. A full row needs 778 px, without the date 646. */
+.tracks { container-type: inline-size; }
+@container (max-width: 779px) {
+  .tr { grid-template-columns: 44px minmax(220px, 4fr) minmax(120px, 2fr) 104px 86px; }
+  .tr .c-date { display: none; }
+}
+@container (max-width: 659px) {
+  .tr { grid-template-columns: 44px minmax(200px, 1fr) 104px 86px; }
+  .tr .c-album { display: none; }
+}
+@container (max-width: 519px) {
+  .tr { grid-template-columns: 44px minmax(0, 1fr) 86px; }
+  .tr > :nth-child(5) { display: none; }
+}
 .tr .dur { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 .tr .rowmore { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; color: var(--fg-dim); opacity: 0; transition: opacity .12s, background .12s; }
 .tr .rowmore .ic { width: 18px; height: 18px; }

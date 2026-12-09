@@ -78,7 +78,8 @@ function fmtTotal(tracks) {
 function toast(msg, err) {
   const t = h('div', { class: 'toast' + (err ? ' err' : ''), text: msg });
   $('#toasts').append(t);
-  setTimeout(() => { t.classList.add('out'); setTimeout(() => t.remove(), 300); }, err ? 4200 : 2400);
+  // errors stay up long enough to read, longer ones a bit longer
+  setTimeout(() => { t.classList.add('out'); setTimeout(() => t.remove(), 300); }, err ? clamp(msg.length * 55, 4200, 9000) : 2400);
 }
 
 // =============================================================================================
@@ -404,6 +405,9 @@ let trayT = 0; // pending tray-state send (see the Tray section)
 const LAY = { sbMin: 240, sbMax: 420, sbDef: 300, rail: 72, npMin: 280, npMax: 360, mainMin: 520 };
 let sbPeek = false; // the library was opened by hand although the window is too narrow for it
 let sbAuto = false; // the library is a rail only because the window is too narrow
+let npPeek = false; // the now-playing panel was opened by hand although the window is too narrow for it
+let npAuto = false; // the now-playing panel is hidden only because the window is too narrow
+const npShown = () => !!S.set.npOpen && !npAuto;
 const saved = store.get('cw.settings', {}) || {};
 const S = {
   me: null, liked: new Set(), ratings: {}, ratedPl: {}, retiredPl: [], playlists: [], savedPl: new Set(), following: null,
@@ -439,8 +443,7 @@ async function applyAppearance() {
   const see = Math.round(num(S.set.see, 0, 90, 0));
   b.classList.toggle('see-through', see > 0);
   root.style.setProperty('--see', (100 - see) + '%');
-  b.classList.toggle('np-hidden', !S.set.npOpen);
-  b.classList.toggle('eco-bg', !!S.set.ecoBg);
+  b.classList.toggle('eco-bg', !!S.set.ecoBg); // np-hidden is set by fitLayout (it can also hide for room)
   b.style.zoom = String(num(S.set.scale, 0.75, 1.5, 1));
   fitLayout();
   let fam = String(S.set.font || '').replace(/[^\w \-]/g, '').slice(0, 60);
@@ -473,6 +476,14 @@ function fitLayout() {
   sbAuto = short > 0 && !sbPeek && !S.set.sbRail;
   const rail = !!S.set.sbRail || sbAuto;
   if (rail) { sb = LAY.rail; np = npOn ? clamp(room - sb - LAY.mainMin, LAY.npMin, LAY.npMax) : 0; }
+  // still too narrow with the library folded (a window snapped to half a 1080p screen): the
+  // now-playing panel steps aside too, like Spotify's. Its button still opens it.
+  const npTight = npOn && room - LAY.rail - LAY.npMin < LAY.mainMin;
+  if (!npTight) npPeek = false;
+  npAuto = npTight && !npPeek;
+  if (npAuto) np = 0;
+  b.classList.toggle('np-hidden', !npOn || npAuto);
+  $('#btn-np').classList.toggle('on', npOn && !npAuto);
   const st = document.documentElement.style;
   st.setProperty('--sbw', sb + 'px');
   st.setProperty('--npw', (np || LAY.npMax) + 'px');
@@ -1631,6 +1642,14 @@ function streamKbps(x) {
 // SoundCloud's adaptive-bitrate streams ("abr_sq", "abr_hq"; a playlist of other streams) can't
 // be resolved by web clients (they answer 404), so they're only ever a last resort.
 const isAbr = (x) => /^abr_/i.test(String(x.preset || '')) || /mpegurl/i.test((x.format && x.format.mime_type) || '');
+// Some uploads are only offered DRM-encrypted. Those need the browser's DRM module, which WebView2
+// doesn't have, so they can't play here. False when the track's streams aren't known yet.
+function drmOnly(t) {
+  const list = ((t && t.media && t.media.transcodings) || []).filter((x) => x && x.format);
+  return list.length > 0 && list.every((x) => /encrypted/i.test(x.format.protocol || ''));
+}
+const DRM_NOTE = 'copy-protected (DRM), so it only plays on soundcloud.com';
+const playable = (t) => isTrack(t) && !drmOnly(t);
 // Every playable stream, best first. Playback tries them in order until one resolves.
 function rankTranscodings(t) {
   const list = ((t.media && t.media.transcodings) || []).filter((x) => x && x.url && x.format);
@@ -1677,7 +1696,10 @@ async function openStream(t, el, alive, onFatal) {
   }
   if (!alive()) return null;
   const cands = rankTranscodings(t);
-  if (!cands.length) throw new Error(t.policy === 'BLOCK' ? 'not available in your region' : 'no playable stream');
+  if (!cands.length) {
+    if (t.policy !== 'BLOCK' && drmOnly(t)) throw Object.assign(new Error(DRM_NOTE), { drm: true });
+    throw new Error(t.policy === 'BLOCK' ? 'not available in your region' : 'no playable stream');
+  }
   // If SoundCloud refuses one stream, fall back to the next best instead of skipping the song.
   let tc = null, info = null, lastErr = null;
   for (const c of cands.slice(0, 4)) {
@@ -1725,6 +1747,16 @@ function failTrack(t, e, id) {
   P.failedId = id;
   if (P.hls) { P.hls.stop(); P.hls = null; }
   setLoading(false);
+  if (e && e.drm) {
+    // only found out now (the list didn't say): take it out of the queue and go on, like a locked
+    // song that was never queued. The queue shrinks each time, so this can't loop.
+    const q = S.queue;
+    if (q.tracks[q.order[q.pos]] === t) { q.order.splice(q.pos, 1); q.pos--; renderQueuePanel(); }
+    $$(`.tr[data-tid="${Number(t.id)}"]`).forEach((r) => r.classList.add('drm'));
+    toast(`Skipped “${t.title}”: ${DRM_NOTE}`);
+    if (q.pos + 1 < q.order.length || S.set.repeat === 'all' || S.set.autoplay !== false) setTimeout(() => { if (id === P.loadId) next(false); }, 300);
+    return;
+  }
   toast(`Can't play “${t.title}”: ${e.message || e}`, true);
   if (++P.fails < 5 && S.queue.pos < S.queue.order.length - 1) setTimeout(() => { if (id === P.loadId) next(true); }, 1200);
 }
@@ -1740,9 +1772,13 @@ function togglePlay() {
 }
 
 function playFrom(tracks, i, ctx) {
-  const list = tracks.filter(isTrack);
-  if (!list.length) return;
-  const start = clamp(list.indexOf(tracks[i]) >= 0 ? list.indexOf(tracks[i]) : 0, 0, list.length - 1);
+  // locked (DRM-only) songs never enter the queue, like greyed-out songs on Spotify
+  const all = tracks.filter(isTrack), list = all.filter(playable);
+  if (!list.length) { if (all.length) toast(all.length === 1 ? `“${all[0].title}” is ${DRM_NOTE}` : `Nothing here plays in Cloudwave: it's all ${DRM_NOTE}`); return; }
+  // start at the picked song, or the first playable one after it
+  const from = all.indexOf(tracks[i]);
+  const first = from >= 0 ? all.slice(from).find(playable) : null;
+  const start = first ? list.indexOf(first) : 0;
   const q = S.queue;
   q.tracks = list.slice();
   q.name = (ctx && ctx.name) || '';
@@ -1824,7 +1860,7 @@ function autoplayMore() {
         list = ((d && d.collection) || []).map((x) => (x && x.track ? x.track : x)).filter((x) => x && Number.isSafeInteger(Number(x.id)) && Number(x.id) > 0);
       } catch { continue; }
       list = list.filter((t, i, a) => !have.has(Number(t.id)) && a.findIndex((u) => Number(u.id) === Number(t.id)) === i);
-      list = (await hydrate(list.slice(0, AUTO_BATCH * 2))).filter((t) => t.policy !== 'BLOCK').slice(0, AUTO_BATCH);
+      list = (await hydrate(list.slice(0, AUTO_BATCH * 2))).filter((t) => t.policy !== 'BLOCK' && !drmOnly(t)).slice(0, AUTO_BATCH);
       if (S.queue !== q) return false; // a new queue started meanwhile
       if (!list.length) continue;
       const start = q.tracks.length;
@@ -1879,6 +1915,7 @@ function paintRepeat() {
   b.title = { off: 'Enable repeat', all: 'Repeat one', one: 'Disable repeat' }[S.set.repeat];
 }
 function playNext(t) {
+  if (drmOnly(t)) return toast(`“${t.title}” is ${DRM_NOTE}`);
   const q = S.queue;
   if (!q.order.length) return playFrom([t], 0, { name: 'Your queue' });
   q.tracks.push(t);
@@ -1887,6 +1924,7 @@ function playNext(t) {
   toast('Playing next: ' + t.title);
 }
 function addToQueue(t) {
+  if (drmOnly(t)) return toast(`“${t.title}” is ${DRM_NOTE}`);
   const q = S.queue;
   if (!q.order.length) return playFrom([t], 0, { name: 'Your queue' });
   q.tracks.push(t);
@@ -2339,13 +2377,13 @@ function vizLoop(now) {
   // opacity/transform only: handled by the compositor, no layout or repaint
   const op = (0.22 + pulse * 0.75).toFixed(2), sc = `scale(${(1.08 + pulse * 0.2).toFixed(3)})`;
   const imm = document.body.classList.contains('immersive');
-  for (const s of imm ? ['#imm-glow'] : S.set.npOpen ? ['#np-glow', '#mini-glow'] : ['#mini-glow']) {
+  for (const s of imm ? ['#imm-glow'] : npShown() ? ['#np-glow', '#mini-glow'] : ['#mini-glow']) {
     const g = $(s);
     if (g.style.opacity !== op) g.style.opacity = op;
     if (g.style.transform !== sc) g.style.transform = sc;
   }
   if (imm) drawImmersive($('#imm-viz'));
-  else if (S.set.npOpen) drawRing($('#ring'));
+  else if (npShown()) drawRing($('#ring'));
   drawBars($('#mini-viz'), 24);
   if (EQV.open) drawCurve();
 }
@@ -2904,10 +2942,17 @@ function actionsEl(tracks, ctx, extra) {
 }
 function trackRow(t, i, list) {
   const r = h('div', { class: 'tr', dataset: { tid: String(Number(t.id)) } });
-  const play = () => { const k = list.tracks.indexOf(t); if (list.onPlay) list.onPlay(k); else playFrom(list.tracks, k, list.ctx); };
+  const play = () => {
+    if (drmOnly(t)) { toast(`“${t.title}” is ${DRM_NOTE}`); return; } // greyed out: nothing to start
+    const k = list.tracks.indexOf(t); if (list.onPlay) list.onPlay(k); else playFrom(list.tracks, k, list.ctx);
+  };
   const tags = [];
   if (t.policy === 'SNIP') tags.push(h('span', { class: 'tag go', text: 'GO+' }));
   else if (t.policy === 'BLOCK') tags.push(h('span', { class: 'tag', text: 'BLOCKED' }));
+  else if (drmOnly(t)) {
+    r.classList.add('drm');
+    tags.push(h('span', { class: 'tag drm', title: 'Copy-protected (DRM): SoundCloud only streams it encrypted, so it plays on soundcloud.com but not in Cloudwave' }, ic('lock')));
+  }
   const repost = t._repost ? h('span', { class: 'tag', text: '↻ ' + t._repost }) : null;
   r.append(
     h('div', { class: 'num' }, h('span', { class: 'n', text: String(i + 1) }), h('button', { class: 'rowplay', title: 'Play', onclick: (e) => { e.stopPropagation(); play(); } }, ic('play')), h('span', { class: 'eqbars' }, h('i'), h('i'), h('i'), h('i'))),
@@ -5296,10 +5341,11 @@ function wire() {
   $('#np-like').onclick = () => toggleLike(S.current);
   $('#btn-mute').onclick = () => { S.set.muted = !S.set.muted; paintVolume(); saveSettings(); };
   $('#btn-eq').onclick = () => openSettings('audio');
-  $('#btn-np').onclick = () => { S.set.npOpen = !S.set.npOpen; saveSettings(); applyAppearance(); $('#btn-np').classList.toggle('on', S.set.npOpen); };
+  // shows or hides what's on screen: opening it by hand works even on a window too narrow for it
+  $('#btn-np').onclick = () => { const open = !npShown(); S.set.npOpen = open; npPeek = open; saveSettings(); applyAppearance(); };
   $('#btn-queue').onclick = () => go({ v: 'queue' });
   $('#np-openq').onclick = () => go({ v: 'queue' });
-  $('#np-close').onclick = () => { S.set.npOpen = false; saveSettings(); applyAppearance(); $('#btn-np').classList.remove('on'); };
+  $('#np-close').onclick = () => { S.set.npOpen = false; npPeek = false; saveSettings(); applyAppearance(); };
   $('#btn-immersive').onclick = toggleImmersive;
   // the app shell shows the small always-on-top player and hides this window (music keeps going)
   $('#btn-mini').onclick = () => { trayState(); sendIpc('mini'); };
@@ -5384,7 +5430,7 @@ async function boot() {
   paintVolume();
   paintRepeat();
   $('#btn-shuffle').classList.toggle('on', !!S.set.shuffle);
-  $('#btn-np').classList.toggle('on', !!S.set.npOpen);
+  $('#btn-np').classList.toggle('on', npShown());
   renderNpInfo();
   renderQueuePanel();
   renderRatedSidebar();
