@@ -2276,7 +2276,7 @@ if ('mediaSession' in navigator) {
 function saveLast(final = false) {
   if (!S.current) return Promise.resolve();
   const t = S.current;
-  const v = { t: { id: t.id, kind: 'track', title: t.title, artwork_url: t.artwork_url, duration: t.duration, full_duration: t.full_duration, permalink_url: t.permalink_url, user: t.user && { id: t.user.id, username: t.user.username, avatar_url: t.user.avatar_url }, publisher_metadata: t.publisher_metadata && { artist: t.publisher_metadata.artist } }, pos: audio.currentTime || 0, q: S.queue.name, at: Date.now() };
+  const v = { t: { id: t.id, kind: 'track', title: t.title, artwork_url: t.artwork_url, duration: t.duration, full_duration: t.full_duration, permalink_url: t.permalink_url, user: t.user && { id: t.user.id, username: t.user.username, avatar_url: t.user.avatar_url }, publisher_metadata: t.publisher_metadata && { artist: t.publisher_metadata.artist } }, pos: (P.resume ? P.resume.pos : audio.currentTime) || 0, q: S.queue.name, at: Date.now() };
   store.set('cw.last', v);
   const body = JSON.stringify(v);
   if (body.length > 15000) return Promise.resolve();
@@ -4229,6 +4229,169 @@ function importThemeDialog(body) {
   };
   setTimeout(() => ta.focus(), 0);
 }
+// ---- Colour picker -------------------------------------------------------------------------
+// The system dialog behind <input type=color> never opens inside WebView2, so the theme editor has
+// its own: a saturation/brightness square, hue and opacity sliders, hex entry, the theme's other
+// colours, recent picks, a few ideas and (where the engine has one) an eyedropper.
+const CP_RECENT = 'cw.recentColours', CP_RECENT_MAX = 12;
+const CP_IDEAS = ['#ff4d6d', '#ff8a3d', '#ffd23f', '#3ddc97', '#00c2ff', '#4d7cff', '#9b5cff', '#ff5cc8', '#ffffff', '#a3a8b4', '#2a2d36', '#0b0b10'];
+function rgbHsv(r, g, b) {
+  r /= 255; g /= 255; b /= 255;
+  const mx = Math.max(r, g, b), d = mx - Math.min(r, g, b);
+  let hu = 0;
+  if (d) hu = mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [(hu * 60 + 360) % 360, mx ? d / mx : 0, mx];
+}
+function hsvRgb(hu, s, v) {
+  const f = (n) => { const k = (n + hu / 60) % 6; return (v - v * s * Math.max(0, Math.min(k, 4 - k, 1))) * 255; };
+  return [f(5), f(3), f(1)];
+}
+const cpRecent = () => { const r = store.get(CP_RECENT, []); return Array.isArray(r) ? r.filter(hexOk).slice(0, CP_RECENT_MAX) : []; };
+let CP = null; // the open picker: { anchor, close }
+// o: { title, value: '#rrggbb', alpha: 0–100 or null (no opacity), minAlpha, swatches: [[label, hex]], onInput(hex, alpha) }
+function colourPicker(anchor, o) {
+  if (CP) { const same = CP.anchor === anchor; CP.close(); if (same) return; }
+  const minA = o.minAlpha || 0, hasA = o.alpha != null;
+  const orig = { c: o.value, a: o.alpha };
+  let [hu, s, v] = rgbHsv(...hexRgb(o.value)), a = hasA ? o.alpha : 100;
+  const cur = () => rgbHex(hsvRgb(hu, s, v));
+  // greys have no hue of their own: keep the one you were on so the hue slider doesn't jump
+  const fromHex = (x) => { const [nh, ns, nv] = rgbHsv(...hexRgb(x)); hu = ns && nv ? nh : hu; s = ns; v = nv; };
+
+  const thumb = h('i', { class: 'cp-thumb' });
+  const sv = h('div', { class: 'cp-sv', tabindex: '0', role: 'slider', 'aria-label': 'Saturation and brightness' }, thumb);
+  const hueKnob = h('i', { class: 'cp-knob' });
+  const hue = h('div', { class: 'cp-track cp-hue', tabindex: '0', role: 'slider', 'aria-label': 'Hue', 'aria-valuemin': '0', 'aria-valuemax': '360' }, hueKnob);
+  const aKnob = h('i', { class: 'cp-knob' });
+  const alpha = hasA ? h('div', { class: 'cp-track cp-alpha', tabindex: '0', role: 'slider', 'aria-label': 'Opacity', 'aria-valuemin': String(minA), 'aria-valuemax': '100' },
+    minA ? h('b', { class: 'cp-floor', title: `At least ${minA}% so it stays readable` }) : null, aKnob) : null;
+  if (alpha && minA) alpha.querySelector('.cp-floor').style.width = minA + '%';
+  const was = h('button', { class: 'cp-was', title: 'Back to the colour you started with' });
+  const now = h('span', { class: 'cp-now' });
+  was.style.setProperty('--w', orig.c);
+  was.style.setProperty('--wa', String(hasA ? orig.a / 100 : 1));
+  const hexIn = h('input', { class: 'field cp-hex', maxlength: '7', spellcheck: 'false', 'aria-label': 'Hex colour' });
+  const aOut = hasA ? h('span', { class: 'cp-aout' }) : null;
+  const dropper = 'EyeDropper' in window ? h('button', { class: 'round ghost cp-drop', title: 'Pick a colour from the screen' }, ic('pipette')) : null;
+  const sws = [];
+  const swatch = (c, label) => { const b = h('button', { class: 'cp-sw', title: label ? `${label} · ${c}` : c, style: '--c:' + c, dataset: { c } }); b.onclick = () => setHex(c); sws.push(b); return b; };
+  const section = (label, list) => list.length ? h('div', { class: 'cp-sec' }, h('span', { class: 'cp-lbl', text: label }), h('div', { class: 'cp-sws' }, ...list)) : null;
+  const seen = new Set([o.value]);
+  const themeSw = (o.swatches || []).filter(([, c]) => hexOk(c) && !seen.has(c) && seen.add(c)).map(([l, c]) => swatch(c, l));
+  const recentSw = cpRecent().map((c) => swatch(c, 'Recent'));
+  const ideaSw = CP_IDEAS.map((c) => swatch(c));
+  const el = h('div', { class: 'cp' + (hasA ? '' : ' no-alpha'), role: 'dialog', 'aria-label': (o.title || 'Colour') + ' colour' },
+    h('div', { class: 'cp-head' }, h('b', { text: o.title || 'Colour' }), dropper, h('button', { class: 'round ghost', title: 'Done (Enter)', onclick: () => close() }, ic('check'))),
+    sv,
+    h('div', { class: 'cp-bars' }, hue, alpha),
+    h('div', { class: 'cp-mid' }, h('div', { class: 'cp-cmp', title: 'Before · now' }, was, now), hexIn, aOut),
+    section('In this theme', themeSw), section('Recent', recentSw), section('Ideas', ideaSw));
+  // the settings backdrop closes the dialog on any click that reaches it
+  el.addEventListener('click', (e) => e.stopPropagation());
+
+  const paint = (from) => {
+    const hex = cur();
+    el.style.setProperty('--cp-c', hex);
+    el.style.setProperty('--cp-hue', rgbHex(hsvRgb(hu, 1, 1)));
+    el.style.setProperty('--cp-a', String(a / 100));
+    thumb.style.left = (s * 100).toFixed(2) + '%';
+    thumb.style.top = ((1 - v) * 100).toFixed(2) + '%';
+    hueKnob.style.left = ((hu / 360) * 100).toFixed(2) + '%';
+    hue.setAttribute('aria-valuenow', String(Math.round(hu)));
+    sv.setAttribute('aria-valuetext', `${Math.round(s * 100)}% saturation, ${Math.round(v * 100)}% brightness`);
+    if (hasA) { aKnob.style.left = a + '%'; aOut.textContent = a + '%'; alpha.setAttribute('aria-valuenow', String(a)); }
+    if (from !== 'hex') { hexIn.value = hex; hexIn.classList.remove('bad'); }
+    for (const b of sws) b.classList.toggle('on', b.dataset.c === hex);
+  };
+  // the whole app re-themes on every change, so changes are passed on at most once per frame
+  let raf = 0;
+  const emit = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; o.onInput(cur(), hasA ? a : null); }); };
+  const changed = (from) => { paint(from); emit(); };
+  const setHex = (x) => { fromHex(x); changed(); };
+  const setA = (x) => { a = Math.round(clamp(x, minA, 100)); changed(); };
+
+  const drag = (area, fn) => area.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    area.focus();
+    area.setPointerCapture(e.pointerId);
+    el.classList.add('dragging');
+    const move = (ev) => { const r = area.getBoundingClientRect(); fn(clamp((ev.clientX - r.left) / r.width, 0, 1), clamp((ev.clientY - r.top) / r.height, 0, 1)); };
+    const up = () => { area.removeEventListener('pointermove', move); area.removeEventListener('pointerup', up); area.removeEventListener('pointercancel', up); el.classList.remove('dragging'); };
+    area.addEventListener('pointermove', move); area.addEventListener('pointerup', up); area.addEventListener('pointercancel', up);
+    move(e);
+  });
+  const arrows = (area, fn) => area.addEventListener('keydown', (e) => {
+    const st = e.shiftKey ? 10 : 1;
+    const d = { ArrowLeft: [-st, 0], ArrowRight: [st, 0], ArrowUp: [0, st], ArrowDown: [0, -st] }[e.key];
+    if (!d) return;
+    e.preventDefault();
+    fn(d[0], d[1]);
+  });
+  drag(sv, (x, y) => { s = x; v = 1 - y; changed(); });
+  arrows(sv, (dx, dy) => { s = clamp(s + dx / 100, 0, 1); v = clamp(v + dy / 100, 0, 1); changed(); });
+  drag(hue, (x) => { hu = x * 360; changed(); });
+  arrows(hue, (dx, dy) => { hu = (hu + dx + dy + 360) % 360; changed(); });
+  if (hasA) { drag(alpha, (x) => setA(x * 100)); arrows(alpha, (dx, dy) => setA(a + dx + dy)); }
+  hexIn.addEventListener('input', () => {
+    let x = hexIn.value.trim();
+    if (!x.startsWith('#')) x = '#' + x;
+    if (/^#[0-9a-f]{3}$/i.test(x)) x = '#' + [...x.slice(1)].map((c) => c + c).join('');
+    if (hexOk(x)) { fromHex(x.toLowerCase()); changed('hex'); hexIn.classList.remove('bad'); } else hexIn.classList.add('bad');
+  });
+  hexIn.addEventListener('change', () => { hexIn.value = cur(); hexIn.classList.remove('bad'); });
+  was.onclick = () => { fromHex(orig.c); if (hasA) a = orig.a; changed(); };
+  if (dropper) dropper.onclick = async () => {
+    try { const r = await new window.EyeDropper().open(); const x = r && String(r.sRGBHex || '').toLowerCase(); if (hexOk(x)) setHex(x); } catch { /* cancelled */ }
+  };
+
+  const place = () => {
+    if (!anchor.isConnected) return close();
+    const z = num(S.set.scale, 0.75, 1.5, 1), r = anchor.getBoundingClientRect();
+    const W = el.offsetWidth, H = el.offsetHeight, vw = innerWidth / z, vh = innerHeight / z;
+    const top = r.top / z, bottom = r.bottom / z, right = r.right / z;
+    const up = bottom + 8 + H > vh - 8 && top - 8 - H >= 8;
+    const x = clamp(right - W, 8, vw - W - 8), y = clamp(up ? top - 8 - H : bottom + 8, 8, vh - H - 8);
+    el.style.left = x + 'px'; el.style.top = y + 'px';
+    el.style.transformOrigin = `${clamp(right - 22 - x, 0, W)}px ${up ? H : 0}px`;
+  };
+  const onDown = (e) => { if (!el.contains(e.target) && !anchor.contains(e.target)) close(); };
+  const onKey = (e) => {
+    if (e.key === 'Escape' || (e.key === 'Enter' && el.contains(e.target) && e.target.tagName !== 'BUTTON')) { e.preventDefault(); e.stopPropagation(); close(true); }
+  };
+  const onScroll = (e) => { if (!el.contains(e.target)) close(); };
+  let closed = false;
+  function close(refocus) {
+    if (closed) return;
+    closed = true;
+    if (raf) { cancelAnimationFrame(raf); raf = 0; o.onInput(cur(), hasA ? a : null); }
+    document.removeEventListener('pointerdown', onDown, true);
+    window.removeEventListener('keydown', onKey, true);
+    window.removeEventListener('scroll', onScroll, true);
+    window.removeEventListener('resize', place);
+    el.classList.add('out');
+    setTimeout(() => el.remove(), 150);
+    anchor.classList.remove('open');
+    anchor.setAttribute('aria-expanded', 'false');
+    const fin = cur();
+    if (fin !== orig.c) store.set(CP_RECENT, [fin, ...cpRecent().filter((c) => c !== fin)].slice(0, CP_RECENT_MAX));
+    if (CP && CP.anchor === anchor) CP = null;
+    if (refocus && anchor.isConnected) anchor.focus();
+  }
+  // inside the settings backdrop (it's the box fixed-position children are placed in) so the
+  // picker sits above the dialog without being clipped by it
+  (anchor.closest('#modal') || document.body).append(el);
+  paint();
+  place();
+  anchor.classList.add('open');
+  anchor.setAttribute('aria-expanded', 'true');
+  document.addEventListener('pointerdown', onDown, true);
+  window.addEventListener('keydown', onKey, true);
+  window.addEventListener('scroll', onScroll, true);
+  window.addEventListener('resize', place);
+  CP = { anchor, close };
+  requestAnimationFrame(() => sv.focus({ preventScroll: true }));
+}
 function themeEditor(body, existing) {
   const cur = String(S.set.theme);
   const src = existing || (cur.startsWith('custom:') && customThemeById(cur.slice(7))) || (THEMES.find((t) => t.id === cur) || THEMES[0]).base;
@@ -4256,29 +4419,37 @@ function themeEditor(body, existing) {
   const inputs = {};
   const rows = THEME_COLORS.map(([k, label, sub]) => {
     const hasA = k in THEME_ALPHA;
-    const pick = h('input', { type: 'color', class: 'cpick', value: draft.c[k], title: label });
+    const pick = h('button', { class: 'cpick', title: `Pick a colour for ${label}`, 'aria-haspopup': 'dialog', 'aria-expanded': 'false' }, h('i'));
+    const paintPick = () => pick.style.setProperty('--c', draft.c[k]);
     const hex = h('input', { class: 'field hex', value: draft.c[k], maxlength: hasA ? '9' : '7', spellcheck: 'false', title: hasA ? '#rrggbb, or #rrggbbaa with opacity' : '#rrggbb' });
-    const alpha = hasA ? h('input', { type: 'range', min: String(THEME_ALPHA[k]), max: '100', step: '1', value: String(draft.a[k]), class: 'range alpha', title: 'Opacity' }) : null;
-    const aLabel = hasA ? h('span', { class: 'rlabel' }) : null;
-    const paintA = () => { if (!hasA) return; aLabel.textContent = draft.a[k] + '%'; pick.style.setProperty('--op', String(draft.a[k] / 100)); };
-    const setA = (v) => { draft.a[k] = Math.round(num(v, THEME_ALPHA[k], 100, 100)); alpha.value = String(draft.a[k]); paintA(); };
-    pick.oninput = () => { draft.c[k] = pick.value.toLowerCase(); hex.value = draft.c[k]; hex.classList.remove('bad'); live(); };
+    // opacity is set in the picker; the swatch's checkerboard shows it
+    const paintA = () => {
+      if (!hasA) return;
+      pick.style.setProperty('--op', String(draft.a[k] / 100));
+      pick.title = `Pick a colour for ${label}` + (draft.a[k] < 100 ? ` (${draft.a[k]}% opacity)` : '');
+    };
+    const setA = (v) => { draft.a[k] = Math.round(num(v, THEME_ALPHA[k], 100, 100)); paintA(); };
+    pick.onclick = () => colourPicker(pick, {
+      title: label, value: draft.c[k], alpha: hasA ? draft.a[k] : null, minAlpha: hasA ? THEME_ALPHA[k] : 0,
+      swatches: THEME_COLORS.filter(([j]) => j !== k).map(([j, l]) => [l, draft.c[j]]),
+      onInput: (c, al) => { draft.c[k] = c; hex.value = c; hex.classList.remove('bad'); paintPick(); if (al != null) setA(al); live(); },
+    });
     hex.oninput = () => {
       let v = hex.value.trim();
       if (!v.startsWith('#')) v = '#' + v;
       const m8 = hasA && /^(#[0-9a-f]{6})([0-9a-f]{2})$/i.exec(v); // pasted #rrggbbaa → colour + opacity
       if (m8) { setA((parseInt(m8[2], 16) / 255) * 100); v = m8[1]; }
-      if (hexOk(v)) { draft.c[k] = v.toLowerCase(); pick.value = draft.c[k]; hex.classList.remove('bad'); live(); } else hex.classList.add('bad');
+      if (hexOk(v)) { draft.c[k] = v.toLowerCase(); paintPick(); hex.classList.remove('bad'); live(); } else hex.classList.add('bad');
     };
     hex.onchange = () => { if (!hex.classList.contains('bad')) hex.value = draft.c[k]; };
-    if (hasA) alpha.oninput = () => { setA(alpha.value); live(); };
+    paintPick();
     paintA();
-    inputs[k] = { pick, hex, paintA, setA };
+    inputs[k] = { paintPick, hex, paintA, setA };
     return h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: label }), h('span', { text: sub })),
-      h('div', { class: 'cpair' }, hex, pick, hasA ? h('span', { class: 'apair', title: 'Opacity' }, alpha, aLabel) : h('span', { class: 'apair none', title: 'Nothing is behind the background, so it has no opacity' })));
+      h('div', { class: 'cpair' }, hex, pick));
   });
   const syncInputs = () => {
-    for (const [k] of THEME_COLORS) { inputs[k].pick.value = draft.c[k]; inputs[k].hex.value = draft.c[k]; inputs[k].hex.classList.remove('bad'); if (k in THEME_ALPHA) inputs[k].setA(draft.a[k]); }
+    for (const [k] of THEME_COLORS) { inputs[k].paintPick(); inputs[k].hex.value = draft.c[k]; inputs[k].hex.classList.remove('bad'); if (k in THEME_ALPHA) inputs[k].setA(draft.a[k]); }
     mode.value = draft.m; radius.value = String(draft.r); rlabel.textContent = draft.r + 'px';
   };
   const base = h('select', { class: 'field', title: 'Copy colours from another theme' }, h('option', { value: '', text: 'Copy colours from…' }),
@@ -5052,8 +5223,9 @@ async function startApp(me) {
     S.current = last.t;
     S.queue = { name: last.q || '', route: null, tracks: [last.t], order: [0], pos: 0 };
     $('#np-ctx').textContent = last.q || 'Last session';
-    updateNowPlaying();
+    // before updateNowPlaying: it saves the last song, and nothing is loaded yet to read a position from
     P.resume = { t: last.t, pos: Number(last.pos) || 0 };
+    updateNowPlaying();
   }
   S.history = []; S.hpos = -1;
   go({ v: 'home' });
