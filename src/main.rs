@@ -830,6 +830,12 @@ fn main() {
     let mut mini_at: Option<(i32, i32)> = None;
     let mut np_state = String::from("{}"); // last now-playing state from the page, for the mini player
     let mut exit_at: Option<Instant> = None;
+    // A minute after the window loses focus (you're in another app, it's still on screen) the
+    // page is asked to use less memory, which drops Chromium's image and GPU caches like
+    // minimizing does; it's back to normal as soon as the window has focus again.
+    const AWAY_TRIM: Duration = Duration::from_secs(60);
+    let mut trim_at: Option<Instant> = None;
+    let mut trimmed = false;
 
     event_loop.run(move |event, target, control_flow| {
         let mut candidate: Option<String> = None;
@@ -873,6 +879,15 @@ fn main() {
                         }
                         WindowEvent::Focused(f) => {
                             let _ = webview.evaluate_script(&format!("window.cw&&window.cw.onFocus({f})"));
+                            if f {
+                                trim_at = None;
+                                if trimmed {
+                                    trimmed = false;
+                                    let _ = webview.set_memory_usage_level(MemoryUsageLevel::Normal);
+                                }
+                            } else {
+                                trim_at = Some(Instant::now() + AWAY_TRIM);
+                            }
                         }
                         _ => {}
                     }
@@ -1283,8 +1298,16 @@ fn main() {
         if exit_at.map(|t| now >= t).unwrap_or(false) {
             *control_flow = ControlFlow::Exit;
         }
+        if trim_at.map(|t| now >= t).unwrap_or(false) {
+            trim_at = None;
+            // hidden or minimized pages are already on Low (show_page)
+            if window.is_visible() && !window.is_minimized() {
+                let _ = webview.set_memory_usage_level(MemoryUsageLevel::Low);
+                trimmed = true;
+            }
+        }
         let popup_deadline = popup.as_ref().filter(|p| !p.shown).map(|p| p.hidden_at + POP_IDLE);
-        for d in [bridge_deadline, popup_deadline, exit_at].into_iter().flatten() {
+        for d in [bridge_deadline, popup_deadline, exit_at, trim_at].into_iter().flatten() {
             match *control_flow {
                 ControlFlow::Exit => {}
                 ControlFlow::WaitUntil(t) if t <= d => {}

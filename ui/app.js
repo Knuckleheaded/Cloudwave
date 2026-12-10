@@ -5587,6 +5587,9 @@ function toggleImmersive() {
   const on = !document.body.classList.contains('immersive');
   document.body.classList.toggle('immersive', on);
   if (on !== immersiveFs) { sendIpc('fs'); immersiveFs = on; }
+  // a hidden canvas keeps its full-screen pixel buffer (tens of MB of GPU memory at 1440p+);
+  // drop it, and the next visit sizes it again
+  if (!on) { const cv = $('#imm-viz'); cv.width = cv.height = 0; cv._g = null; }
   wakeViz();
 }
 function onKey(e) {
