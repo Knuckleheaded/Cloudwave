@@ -2907,6 +2907,7 @@ function navBtns() { $('#nav-back').disabled = S.hpos <= 0; $('#nav-fwd').disabl
 async function render() {
   const tok = ++viewTok;
   const el = $('#view');
+  closeNotifPop();
   for (const f of viewCleanup.splice(0)) { try { f(); } catch { /* already gone */ } }
   el.replaceChildren();
   el.scrollTop = 0;
@@ -3197,8 +3198,8 @@ function switchRoute(r) {
   go(r, false, false);
 }
 // Grid of cards that keeps loading pages as you scroll (followers, search results, …).
-function cardGrid(first, more, mk) {
-  const grid = h('div', { class: 'cards grid' }, ...first.map(mk));
+function cardGrid(first, more, mk, cls = 'cards grid') {
+  const grid = h('div', { class: cls }, ...first.map(mk));
   const sentinel = h('div', { class: 'loadmore' });
   const wrap = h('div', null, grid, sentinel);
   if (!more) return wrap;
@@ -3270,6 +3271,129 @@ async function toggleFollow(u, btn, paint) {
     paint();
     toast('Couldn’t update follow: ' + e.message, true);
   } finally { btn.disabled = false; }
+}
+
+// =============================================================================================
+// Notifications: likes, reposts, comments and follows on your tracks, like soundcloud.com's
+// bell. It's the same feed the website reads (/activities), checked every few minutes while the
+// window is shown. "Unread" means newer than the newest one you've seen, remembered on this PC.
+// =============================================================================================
+const NOTIF = { items: [], at: 0, busy: null, pop: null, closePop: null };
+const NOTIF_POLL = 5 * 60e3;
+const NOTIF_FILTERS = [['all', 'All'], ['likes', 'Likes'], ['reposts', 'Reposts'], ['follows', 'Follows'], ['comments', 'Comments']];
+const notifTime = (a) => Date.parse(a && a.created_at) || 0;
+const notifOk = (a) => !!(a && typeof a === 'object' && typeof a.type === 'string' && a.user && a.user.id);
+const notifTarget = (a) => a.track || a.playlist || (a.comment && a.comment.track) || null;
+function fmtAgo(s) {
+  const t = Date.parse(s);
+  if (!t) return '';
+  const min = (Date.now() - t) / 60e3;
+  if (min < 1) return 'Just now';
+  if (min < 60) return `${Math.floor(min)} minute${min < 2 ? '' : 's'} ago`;
+  if (min < 1440) return `${Math.floor(min / 60)} hour${min < 120 ? '' : 's'} ago`;
+  return fmtDate(s);
+}
+function notifText(a) {
+  const tgt = notifTarget(a);
+  const what = a.playlist ? `your ${a.playlist.is_album ? 'album' : 'playlist'}` : 'your track';
+  const name = tgt && tgt.title ? ` “${tgt.title}”` : '';
+  switch (a.type) {
+    case 'track-like': case 'playlist-like': return `liked ${what}${name}`;
+    case 'track-repost': case 'playlist-repost': return `reposted ${what}${name}`;
+    case 'comment': return `commented on ${what}${name}`;
+    case 'mention': return `mentioned you in a comment${name ? ' on' + name : ''}`;
+    case 'affiliation': return 'started following you';
+    default: return 'interacted with you';
+  }
+}
+const notifSeen = () => Date.parse(S.set.notifSeen) || 0;
+function paintBell() {
+  const b = $('#open-notifs');
+  if (!b) return;
+  b.hidden = !S.me;
+  const unread = NOTIF.items.some((a) => notifTime(a) > notifSeen());
+  b.classList.toggle('unread', unread);
+  b.title = unread ? 'Notifications (new)' : 'Notifications';
+}
+function markNotifsSeen() {
+  const newest = Math.max(0, ...NOTIF.items.map(notifTime));
+  if (newest > notifSeen()) { S.set.notifSeen = new Date(newest).toISOString(); saveSettings(); }
+  paintBell();
+}
+function loadNotifs(force) {
+  if (!S.me) return Promise.resolve(NOTIF.items);
+  if (NOTIF.busy) return NOTIF.busy;
+  if (!force && Date.now() - NOTIF.at < 30e3) return Promise.resolve(NOTIF.items);
+  NOTIF.busy = api('/activities?limit=20').then((d) => {
+    NOTIF.items = ((d && d.collection) || []).filter(notifOk);
+    NOTIF.at = Date.now();
+    // first run on this PC: start from what's there now instead of calling all of it new
+    if (!S.set.notifSeen) markNotifsSeen();
+    paintBell();
+    return NOTIF.items;
+  }).catch(() => NOTIF.items).finally(() => { NOTIF.busy = null; });
+  return NOTIF.busy;
+}
+function notifRow(a, seen, done) {
+  const u = a.user, tgt = notifTarget(a);
+  const leave = (fn) => () => { if (done) done(); fn(); };
+  const openUser = leave(() => go({ v: 'user', id: u.id }));
+  let side = null;
+  if (a.type === 'affiliation') {
+    const fb = h('button', { class: 'btn small follow' });
+    const paint = () => { const on = !!(S.following && S.following.has(Number(u.id))); fb.classList.toggle('on', on); fb.textContent = on ? 'Following' : 'Follow back'; };
+    fb.onclick = (e) => { e.stopPropagation(); toggleFollow(u, fb, paint); };
+    paint();
+    loadFollowing().then(paint);
+    side = fb;
+  } else if (tgt) {
+    const isPl = !!a.playlist;
+    side = h('button', { class: 'notif-art', title: isPl ? 'Open' : 'Play', onclick: leave(() => {
+      if (isPl) go({ v: 'playlist', id: Number(tgt.id) });
+      else if (isTrack(tgt)) playFrom([tgt], 0, { name: 'Notifications', route: { v: 'notifications' } });
+    }) }, imgEl(isPl ? plArt(tgt) : tArt(tgt, 'large')), isPl ? null : h('span', { class: 'notif-play' }, ic('play')));
+  }
+  const body = String((a.comment && a.comment.body) || '').trim();
+  return h('div', { class: 'notif' + (notifTime(a) > seen ? ' unread' : '') },
+    h('button', { class: 'notif-av', title: u.username || '', onclick: openUser }, imgEl(artUrl(u.avatar_url, 'large'))),
+    h('div', { class: 'notif-body' },
+      h('div', { class: 'notif-msg' }, h('b', { class: 'linky', text: u.username || 'Someone', onclick: openUser }), ' ', h('span', { text: notifText(a) })),
+      body ? h('div', { class: 'notif-quote', text: body.slice(0, 300) }) : null,
+      h('div', { class: 'notif-when', text: fmtAgo(a.created_at) })),
+    side);
+}
+function closeNotifPop() { if (NOTIF.closePop) NOTIF.closePop(); }
+async function toggleNotifPop() {
+  if (NOTIF.pop) { closeNotifPop(); return; }
+  const btn = $('#open-notifs');
+  const list = h('div', { class: 'notif-list' }, spinnerBox());
+  const pop = h('div', { class: 'notif-pop', role: 'dialog', 'aria-label': 'Notifications' },
+    h('div', { class: 'notif-head' }, h('h3', { text: 'Notifications' })),
+    list,
+    h('button', { class: 'notif-all', text: 'View all notifications', onclick: () => { closeNotifPop(); go({ v: 'notifications' }); } }));
+  // under the bell, kept on screen (screen pixels → the page's own, as for menus)
+  const r = btn.getBoundingClientRect(), z = num(S.set.scale, 0.75, 1.5, 1);
+  pop.style.top = (r.bottom / z + 8) + 'px';
+  pop.style.right = Math.max(8, (innerWidth - r.right) / z - 60) + 'px';
+  document.body.append(pop);
+  NOTIF.pop = pop;
+  btn.classList.add('on');
+  const away = (e) => { if (!pop.contains(e.target) && !btn.contains(e.target)) closeNotifPop(); };
+  const esc = (e) => { if (e.key === 'Escape') { e.stopPropagation(); closeNotifPop(); } };
+  document.addEventListener('mousedown', away, true);
+  window.addEventListener('keydown', esc, true);
+  NOTIF.closePop = () => {
+    pop.remove(); btn.classList.remove('on');
+    document.removeEventListener('mousedown', away, true);
+    window.removeEventListener('keydown', esc, true);
+    NOTIF.pop = NOTIF.closePop = null;
+  };
+  const seen = notifSeen();
+  const items = await loadNotifs(true);
+  if (NOTIF.pop !== pop) return;
+  list.replaceChildren(...(items.length ? items.slice(0, 12).map((a) => notifRow(a, seen, closeNotifPop))
+    : [h('p', { class: 'notif-none', text: 'No notifications yet. Likes, reposts, comments and new followers show up here.' })]));
+  markNotifsSeen();
 }
 
 const VIEWS = {
@@ -3521,6 +3645,26 @@ const VIEWS = {
       tracks.length ? trackList(tracks, ctx, null, { date: 'Released' })
         : h('div', { class: 'empty' }, ic('station'), h('h3', { text: 'No station for this song yet' }), h('p', { text: 'SoundCloud hasn’t found similar songs for it.' })));
     maybeAutoplay(tracks, ctx);
+  },
+
+  // Every notification, newest first, filtered like soundcloud.com's (All, Likes, Reposts, …)
+  async notifications(el, tok, v) {
+    const f = NOTIF_FILTERS.some(([k]) => k === v.f) ? v.f : 'all';
+    const seen = notifSeen();
+    const pad = h('div', { class: 'view-pad' },
+      h('div', { class: 'greeting', text: 'Notifications' }),
+      h('div', { class: 'chips' }, ...NOTIF_FILTERS.map(([k, label]) => h('button', { class: 'chip' + (k === f ? ' on' : ''), text: label, onclick: () => switchRoute({ v: 'notifications', f: k }) }))));
+    const box = h('div', { class: 'notif-page' }, spinnerBox());
+    el.append(pad, box);
+    const more = pager(`/activities${f === 'all' ? '' : '/' + f}?limit=50`, (d) => ((d && d.collection) || []).filter(notifOk));
+    const first = (await more()) || [];
+    if (!alive(tok)) return;
+    if (f === 'all') { NOTIF.items = first.slice(0, 20); NOTIF.at = Date.now(); markNotifsSeen(); }
+    if (!first.length) {
+      box.replaceChildren(h('div', { class: 'empty' }, ic('bell'), h('h3', { text: f === 'all' ? 'No notifications yet' : `No ${NOTIF_FILTERS.find(([k]) => k === f)[1].toLowerCase()} yet` }), h('p', { text: 'Likes, reposts, comments and new followers show up here.' })));
+      return;
+    }
+    box.replaceChildren(cardGrid(first, more, (a) => notifRow(a, seen), 'notif-list'));
   },
 
   async user(el, tok, v) {
@@ -5451,6 +5595,8 @@ async function startApp(me) {
   STATS.ready = loadStats();
   await loadRatings();
   loadLiked();
+  paintBell();
+  loadNotifs(true);
   loadPlan();
   applySpeed();
   applyUsage();
@@ -5514,6 +5660,10 @@ function wire() {
   $('#search').addEventListener('input', (e) => doSearch(e.target.value.slice(0, 200)));
   $('#search').addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(e.target.value.slice(0, 200)); });
   $('#open-settings').onclick = () => openSettings();
+  $('#open-notifs').onclick = () => toggleNotifPop();
+  // new notifications: every few minutes while the window is shown, and when it's shown again
+  setInterval(() => { if (!document.hidden) loadNotifs(true); }, NOTIF_POLL);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - NOTIF.at > NOTIF_POLL) loadNotifs(true); });
   $('#userchip').onclick = () => { if (S.me) go({ v: 'user', id: S.me.id }); };
   $('#sb-new').onclick = (e) => {
     if (!S.me) return;
