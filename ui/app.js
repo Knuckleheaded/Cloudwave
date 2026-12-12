@@ -98,8 +98,14 @@ async function getJSON(url, opts) {
   return data;
 }
 const post = (url, body) => getJSON(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+// An expired sign-in is renewed in the background; this is only when that wasn't possible (signed
+// out on soundcloud.com too): the backend then has no sign-in left. Said once, not per request.
+let toldExpired = false;
 const api = (p, m = 'GET', b) => post('/api', { m, p, b }).catch((e) => {
-  if (e.status === 401 && S.me) toast('Your SoundCloud session expired — please sign in again.', true);
+  if (e.status === 401 && e.message === 'not_logged_in' && S.me && !toldExpired) {
+    toldExpired = true;
+    toast('Your SoundCloud sign-in expired. Restart Cloudwave to sign in again.', true);
+  }
   throw e;
 });
 function pathOf(href) {
@@ -5533,6 +5539,22 @@ function showGate(msg) {
   $('#gate-login').disabled = false;
 }
 function gateStatus(msg, err) { const st = $('#gate-status'); st.textContent = msg; st.classList.toggle('err', !!err); }
+// Signed in, but SoundCloud couldn't be reached at start (VPN reconnecting, Wi-Fi waking up): keep
+// trying by itself instead of asking to sign in again. "Sign in" stays available meanwhile.
+const RETRY_WAIT = [3, 5, 10, 20, 30];
+async function retrySession(n) {
+  if (S.me) return;
+  if (!n) showGate('Couldn’t reach SoundCloud. Trying again…');
+  await new Promise((r) => setTimeout(r, RETRY_WAIT[Math.min(n, RETRY_WAIT.length - 1)] * 1000));
+  if (S.me) return;
+  let s = null;
+  try { s = await getJSON('/session'); } catch { /* backend busy */ }
+  if (S.me) return;
+  if (s && s.logged_in) return startApp(s.me);
+  const signingIn = $('#gate-login').disabled; // the user clicked "Sign in": leave its status alone
+  if (s && !s.has_token) { if (!signingIn) showGate('Your SoundCloud sign-in expired. Please sign in again.'); return; }
+  retrySession(n + 1);
+}
 window.cw = {
   onLogin: async () => {
     gateStatus('Signed in! Loading your library…');
@@ -5585,6 +5607,7 @@ function setFocused(f) {
 }
 
 async function startApp(me) {
+  if (S.me) return; // already started (a background retry and "Sign in" can both arrive)
   S.me = me;
   document.body.classList.remove('gated');
   const av = $('#avatar');
@@ -5804,7 +5827,8 @@ async function boot() {
   try { s = await getJSON('/session'); } catch { /* backend unavailable */ }
   if (s && typeof s.version === 'string') S.version = s.version.slice(0, 20);
   if (s && s.logged_in) startApp(s.me);
-  else showGate(s && s.has_token ? 'Couldn’t reach SoundCloud — check your connection, or sign in again.' : '');
+  else if (s && s.has_token) retrySession(0);
+  else showGate('');
   // a moment after startup, so it never slows down opening the app
   if (S.set.updates !== false) setTimeout(() => checkForUpdates(false), 2500);
 }

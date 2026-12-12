@@ -27,6 +27,8 @@ pub enum UserEvent {
     Ipc(String),
     LoginIpc(String),
     LoginResult(Result<(), String>),
+    /// The saved sign-in expired: sign in again silently, then answer whether that worked.
+    Renew(std::sync::mpsc::Sender<bool>),
     BridgeCall(BridgeCall),
     BridgeIpc(String),
     Discord(String),
@@ -344,25 +346,50 @@ struct Login {
     window: Window,
     webview: WebView,
     _ctx: WebContext,
+    /// Hidden: renewing an expired sign-in by itself (see UserEvent::Renew). Shown if the user
+    /// clicks "Sign in" meanwhile.
+    silent: Option<Instant>,
+    shown: Arc<std::sync::atomic::AtomicBool>,
 }
+
+impl Login {
+    fn show(&mut self) {
+        if self.silent.take().is_some() {
+            let _ = self.webview.load_url("https://soundcloud.com/signin");
+        }
+        self.shown.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.window.set_visible(true);
+        self.window.set_focus();
+    }
+}
+
+/// How long a silent sign-in may take: SoundCloud's site, when it's still signed in, hands over a
+/// fresh credential within seconds of loading.
+const SILENT_LOGIN: Duration = Duration::from_secs(25);
 
 fn open_login(
     target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
     proxy: &EventLoopProxy<UserEvent>,
     data_dir: &std::path::Path,
+    silent: bool,
 ) -> Option<Login> {
     let (small, big) = window_icons(target);
     let window = WindowBuilder::new()
         .with_title("Sign in to SoundCloud — Cloudwave")
         .with_inner_size(LogicalSize::new(520.0, 780.0))
+        .with_visible(!silent)
         .with_window_icon(Some(small))
         .with_taskbar_icon(Some(big))
         .build(target)
         .ok()?;
     let mut ctx = WebContext::new(Some(data_dir.join("webview-login")));
     let p = proxy.clone();
+    // A hidden page never opens anything: no browser tabs, no pop-up windows.
+    let shown = Arc::new(std::sync::atomic::AtomicBool::new(!silent));
+    let (s1, s2) = (shown.clone(), shown.clone());
     let webview = WebViewBuilder::new_with_web_context(&mut ctx)
-        .with_url("https://soundcloud.com/signin")
+        // signed in on SoundCloud's site already: its home page uses (and so hands over) a fresh credential
+        .with_url(if silent { "https://soundcloud.com/" } else { "https://soundcloud.com/signin" })
         .with_initialization_script(LOGIN_JS)
         .with_devtools(false)
         .with_ipc_handler(move |req| {
@@ -373,16 +400,18 @@ fn open_login(
                 let _ = p.send_event(UserEvent::LoginIpc(req.into_body()));
             }
         })
-        .with_navigation_handler(|u| {
+        .with_navigation_handler(move |u| {
             if login_nav_allowed(&u) {
                 true
             } else {
-                open_external(&u);
+                if s1.load(std::sync::atomic::Ordering::Relaxed) {
+                    open_external(&u);
+                }
                 false
             }
         })
-        .with_new_window_req_handler(|u, _| {
-            if login_nav_allowed(&u) {
+        .with_new_window_req_handler(move |u, _| {
+            if s2.load(std::sync::atomic::Ordering::Relaxed) && login_nav_allowed(&u) {
                 NewWindowResponse::Allow
             } else {
                 NewWindowResponse::Deny
@@ -390,7 +419,7 @@ fn open_login(
         })
         .build(&window)
         .ok()?;
-    Some(Login { window, webview, _ctx: ctx })
+    Some(Login { window, webview, _ctx: ctx, silent: silent.then(Instant::now), shown })
 }
 
 /// Hidden soundcloud.com page used to send account changes (see BRIDGE_JS). Created on demand,
@@ -747,6 +776,14 @@ fn main() {
             rx.recv_timeout(Duration::from_secs(300))
                 .unwrap_or_else(|_| Err("SoundCloud's security check wasn't completed".into()))
         }));
+        // Expired sign-ins are renewed on the UI thread too; the calling worker thread waits.
+        let p = std::sync::Mutex::new(proxy.clone());
+        state.set_renew(Box::new(move || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let sent = p.lock().map(|p| p.send_event(UserEvent::Renew(tx)).is_ok()).unwrap_or(false);
+            // a little longer than SILENT_LOGIN: the event loop answers first
+            sent && rx.recv_timeout(SILENT_LOGIN + Duration::from_secs(10)).unwrap_or(false)
+        }));
     }
 
     let (small, big) = window_icons(&event_loop);
@@ -815,6 +852,8 @@ fn main() {
         discord::spawn(data_dir.clone(), Box::new(move |s| { let _ = p.send_event(UserEvent::Discord(s)); }))
     };
     let mut login_busy = false;
+    // waiting for the sign-in window to deliver (see UserEvent::Renew)
+    let mut renew_waiters: Vec<std::sync::mpsc::Sender<bool>> = Vec::new();
     let mut tried_token: Option<String> = None;
     let mut seen_cookie_names = String::new();
     let mut next_poll = Instant::now();
@@ -895,6 +934,9 @@ fn main() {
                     if let WindowEvent::CloseRequested = event {
                         login = None;
                         login_busy = false;
+                        for w in renew_waiters.drain(..) {
+                            let _ = w.send(false);
+                        }
                         let _ = webview.evaluate_script("window.cw&&window.cw.onLoginCancel()");
                     }
                 } else if bridge.as_ref().map(|b| b.window.id() == window_id).unwrap_or(false) {
@@ -1095,12 +1137,12 @@ fn main() {
                     }
                 }
                 "login" => {
-                    if let Some(l) = &login {
-                        l.window.set_focus();
+                    if let Some(l) = &mut login {
+                        l.show(); // also takes over a silent sign-in that's under way
                     } else {
                         tried_token = None;
                         close_bridge(&mut bridge, "Signing in again — please retry");
-                        login = open_login(target, &proxy, &data_dir);
+                        login = open_login(target, &proxy, &data_dir, false);
                         if login.is_none() {
                             let _ = webview.evaluate_script("window.cw&&window.cw.onLoginError('Could not open the sign-in window')");
                         }
@@ -1227,14 +1269,35 @@ fn main() {
                     }
                 }
             }
+            Event::UserEvent(UserEvent::Renew(tx)) => {
+                if login.is_some() {
+                    renew_waiters.push(tx); // one is open already (silent or not): wait for it
+                } else if let Some(l) = open_login(target, &proxy, &data_dir, true) {
+                    net::append_log(&data_dir, "login: silent sign-in started");
+                    tried_token = None;
+                    login = Some(l);
+                    renew_waiters.push(tx);
+                } else {
+                    let _ = tx.send(false);
+                }
+            }
             Event::UserEvent(UserEvent::LoginResult(r)) => {
                 login_busy = false;
                 net::append_log(&data_dir, &match &r { Ok(()) => "login: ok".to_string(), Err(e) => format!("login: failed: {e}") });
+                let silent = login.as_ref().is_some_and(|l| l.silent.is_some());
                 match r {
                     Ok(()) => {
                         login = None;
-                        let _ = webview.evaluate_script("window.cw&&window.cw.onLogin()");
+                        for w in renew_waiters.drain(..) {
+                            let _ = w.send(true);
+                        }
+                        // a silent one renews quietly; the request that needed it carries on
+                        if !silent {
+                            let _ = webview.evaluate_script("window.cw&&window.cw.onLogin()");
+                        }
                     }
+                    // a silent one keeps listening until SILENT_LOGIN
+                    Err(_) if silent => {}
                     Err(e) => {
                         let js = format!(
                             "window.cw&&window.cw.onLoginError({})",
@@ -1247,6 +1310,15 @@ fn main() {
             _ => {}
         }
 
+        // A silent sign-in that didn't get a credential in time: SoundCloud's site isn't signed in
+        // any more (or wants a security check), so the user has to sign in themselves.
+        if login.as_ref().and_then(|l| l.silent).is_some_and(|t| t.elapsed() >= SILENT_LOGIN) && !login_busy {
+            net::append_log(&data_dir, "login: silent sign-in timed out");
+            login = None;
+            for w in renew_waiters.drain(..) {
+                let _ = w.send(false);
+            }
+        }
         // While the sign-in window is open, poll its cookie jar (also catches HttpOnly cookies).
         if let Some(l) = &login {
             if Instant::now() >= next_poll {

@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 use wry::http::{Request, Response};
 
@@ -77,18 +77,30 @@ pub struct State {
     me: RwLock<Option<Value>>,
     dir: PathBuf,
     init: Mutex<bool>,
-    cid_lock: Mutex<()>,
+    /// Held while fetching a client id; when the last fetch succeeded.
+    cid_lock: Mutex<Option<Instant>>,
     rate_lock: Mutex<()>,
     /// One reader or writer at a time for the stats and last-song files.
     file_lock: Mutex<()>,
     img: Mutex<ImgCache>,
     bridge: std::sync::OnceLock<Bridge>,
+    renew: std::sync::OnceLock<Renew>,
+    /// One silent sign-in at a time.
+    renew_lock: Mutex<()>,
     pub update: crate::update::Updater,
 }
 
 /// Sends one account-changing request (method, full api-v2 URL, Authorization value, JSON body)
 /// from a real soundcloud.com page and returns (status, body). Installed by main.rs.
 pub type Bridge = Box<dyn Fn(&str, &str, &str, Option<String>) -> Result<(u16, Vec<u8>), String> + Send + Sync>;
+
+/// Signs in again without asking: opens SoundCloud's own site, hidden, in the sign-in profile, and
+/// waits until it has handed over a fresh credential (true) or gave up (false). Installed by main.rs.
+pub type Renew = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// A client id fetched this recently is current: a refusal then isn't about it, so don't fetch
+/// soundcloud.com and its scripts again (an endpoint that keeps refusing would do that every time).
+const CID_FRESH: Duration = Duration::from_secs(5 * 60);
 
 // ---------------------------------------------------------------------------------------------
 // helpers
@@ -297,17 +309,23 @@ impl State {
             me: RwLock::new(None),
             dir,
             init: Mutex::new(false),
-            cid_lock: Mutex::new(()),
+            cid_lock: Mutex::new(None),
             rate_lock: Mutex::new(()),
             file_lock: Mutex::new(()),
             img: Mutex::new(ImgCache { map: HashMap::new(), order: VecDeque::new(), bytes: 0 }),
             bridge: std::sync::OnceLock::new(),
+            renew: std::sync::OnceLock::new(),
+            renew_lock: Mutex::new(()),
             update: crate::update::Updater::new(),
         }
     }
 
     pub fn set_bridge(&self, b: Bridge) {
         let _ = self.bridge.set(b);
+    }
+
+    pub fn set_renew(&self, r: Renew) {
+        let _ = self.renew.set(r);
     }
 
     fn my_id(&self) -> Option<u64> {
@@ -362,11 +380,14 @@ impl State {
                 return Ok(c);
             }
         }
-        let _g = self.cid_lock.lock().unwrap();
-        if !force {
+        let mut fetched = self.cid_lock.lock().unwrap();
+        // forced, but another request just fetched one (or it's still fresh): use that
+        if !force || fetched.is_some_and(|t| t.elapsed() < CID_FRESH) {
             if let Some(c) = self.client_id.read().unwrap().clone() {
                 return Ok(c);
             }
+        }
+        if !force {
             if let Ok(s) = std::fs::read_to_string(self.dir.join("client_id")) {
                 let s = s.trim();
                 if client_id_looks_valid(s) {
@@ -390,7 +411,8 @@ impl State {
         for u in scripts.iter().rev().take(16) {
             if let Ok(js) = self.get_text(u, 24 << 20) {
                 if let Some(id) = find_client_id(&js) {
-                    drop(_g);
+                    *fetched = Some(Instant::now());
+                    drop(fetched);
                     self.set_client_id(&id);
                     return Ok(id);
                 }
@@ -409,13 +431,32 @@ impl State {
     /// `api_call` with a ready-made body: JSON, or a form (`a=1&b=2`) where SoundCloud's own web
     /// app sends one. The bridge page picks the matching Content-Type from the first character.
     fn api_send(&self, method: &str, pq: &str, payload: Option<Vec<u8>>, ctype: &str) -> Result<(u16, Vec<u8>), String> {
+        self.api_send_with(method, pq, payload, ctype, true, true)
+    }
+
+    /// On a refusal, `new_cid` refetches the client id once (they rotate) and retries; `renew` then,
+    /// if SoundCloud still says 401, signs in again silently (the credentials SoundCloud's site hands
+    /// out now expire) and retries once more. Both off: exactly one request.
+    fn api_send_with(
+        &self,
+        method: &str,
+        pq: &str,
+        payload: Option<Vec<u8>>,
+        ctype: &str,
+        new_cid: bool,
+        renew: bool,
+    ) -> Result<(u16, Vec<u8>), String> {
         if !path_ok(pq) {
             return Err("bad path".into());
         }
         // stored already normalised as a full header value, e.g. "OAuth 2-…" or "Bearer eyJ…"
-        let auth = self.token.read().unwrap().clone().ok_or("not_logged_in")?;
-        for attempt in 0..2 {
-            let cid = self.client_id(attempt == 1)?;
+        let mut auth = self.token.read().unwrap().clone().ok_or("not_logged_in")?;
+        let mut force_cid = false;
+        let mut cid_done = !new_cid;
+        let mut renew_done = !renew;
+        loop {
+            let cid = self.client_id(force_cid)?;
+            force_cid = false;
             let mut u = Url::parse(API).unwrap().join(pq).map_err(|_| "bad path")?;
             if host_of(&u) != "api-v2.soundcloud.com" || u.scheme() != "https" {
                 return Err("bad host".into());
@@ -430,48 +471,98 @@ impl State {
             // Changes go through the soundcloud.com bridge page: SoundCloud's bot protection
             // rejects them from anything that isn't a real browser, and may ask the user to solve
             // a security check there.
-            if method != "GET" {
-                if let Some(bridge) = self.bridge.get() {
-                    let body = payload.as_ref().map(|p| String::from_utf8_lossy(p).into_owned());
-                    let (status, bytes) = bridge(method, u.as_str(), &auth, body)?;
-                    if status == 401 && attempt == 0 {
-                        continue;
-                    }
-                    return Ok((status, bytes));
+            let bridge = if method != "GET" { self.bridge.get() } else { None };
+            let (status, bytes) = if let Some(bridge) = bridge {
+                let body = payload.as_ref().map(|p| String::from_utf8_lossy(p).into_owned());
+                bridge(method, u.as_str(), &auth, body)?
+            } else {
+                macro_rules! hdrs {
+                    ($b:expr) => {
+                        $b.header("Authorization", &auth)
+                            .header("Accept", "application/json, text/javascript, */*; q=0.01")
+                            .header("Origin", "https://soundcloud.com")
+                            .header("Referer", "https://soundcloud.com/")
+                    };
                 }
-            }
-
-            macro_rules! hdrs {
-                ($b:expr) => {
-                    $b.header("Authorization", &auth)
-                        .header("Accept", "application/json, text/javascript, */*; q=0.01")
-                        .header("Origin", "https://soundcloud.com")
-                        .header("Referer", "https://soundcloud.com/")
+                let data = payload.clone().unwrap_or_default();
+                let res = match method {
+                    "GET" => hdrs!(self.agent.get(u.as_str())).call(),
+                    "DELETE" => hdrs!(self.agent.delete(u.as_str())).call(),
+                    "POST" => hdrs!(self.agent.post(u.as_str())).header("Content-Type", ctype).send(data.as_slice()),
+                    "PUT" => hdrs!(self.agent.put(u.as_str())).header("Content-Type", ctype).send(data.as_slice()),
+                    _ => return Err("method not allowed".into()),
                 };
-            }
-            let data = payload.clone().unwrap_or_default();
-            let res = match method {
-                "GET" => hdrs!(self.agent.get(u.as_str())).call(),
-                "DELETE" => hdrs!(self.agent.delete(u.as_str())).call(),
-                "POST" => hdrs!(self.agent.post(u.as_str())).header("Content-Type", ctype).send(data.as_slice()),
-                "PUT" => hdrs!(self.agent.put(u.as_str())).header("Content-Type", ctype).send(data.as_slice()),
-                _ => return Err("method not allowed".into()),
+                let mut r = res.map_err(|e| format!("network error: {e}"))?;
+                let status = r.status().as_u16();
+                let bytes = r
+                    .body_mut()
+                    .with_config()
+                    .limit(32 << 20)
+                    .read_to_vec()
+                    .map_err(|e| format!("read error: {e}"))?;
+                (status, bytes)
             };
-            let mut r = res.map_err(|e| format!("network error: {e}"))?;
-            let status = r.status().as_u16();
-            if (status == 401 || status == 403) && attempt == 0 {
-                // client ids rotate; refresh once and retry
+            // client ids rotate: refetch once and retry (through the bridge a 403 is a security check)
+            if !cid_done && (status == 401 || (status == 403 && bridge.is_none())) {
+                cid_done = true;
+                force_cid = true;
                 continue;
             }
-            let bytes = r
-                .body_mut()
-                .with_config()
-                .limit(32 << 20)
-                .read_to_vec()
-                .map_err(|e| format!("read error: {e}"))?;
+            if status == 401 && !renew_done {
+                renew_done = true;
+                if let Some(a) = self.renew_auth(&auth) {
+                    auth = a;
+                    continue;
+                }
+            }
             return Ok((status, bytes));
         }
-        Err("unauthorized".into())
+    }
+
+    /// SoundCloud refused the credential `stale`. If it has really expired, signs in again without
+    /// asking (see `Renew`) and returns the new credential. If that isn't possible, the saved
+    /// sign-in is over: it's dropped, so the app asks to sign in again instead of failing quietly.
+    fn renew_auth(&self, stale: &str) -> Option<String> {
+        let renew = self.renew.get()?;
+        let _one = self.renew_lock.lock().unwrap();
+        // another request already signed in again meanwhile
+        let cur = self.token.read().unwrap().clone()?;
+        if cur != stale {
+            return Some(cur);
+        }
+        // Some endpoints refuse a working credential for their own reasons: only an expired one
+        // fails /me as well. One plain request; the client id was just refetched.
+        if !matches!(self.api_send_with("GET", "/me", None, "application/json", false, false), Ok((401, _))) {
+            return None;
+        }
+        append_log(&self.dir, "session: expired, signing in again in the background");
+        let ok = renew();
+        match self.token.read().unwrap().clone() {
+            Some(new) if ok && new != stale => {
+                append_log(&self.dir, "session: renewed");
+                return Some(new);
+            }
+            _ => {}
+        }
+        append_log(&self.dir, "session: couldn't renew, sign-in needed");
+        self.drop_token(stale);
+        None
+    }
+
+    /// Forgets the saved sign-in, but only if it's still `stale` (not one that replaced it meanwhile).
+    fn drop_token(&self, stale: &str) {
+        let dropped = {
+            let mut t = self.token.write().unwrap();
+            let same = t.as_deref() == Some(stale);
+            if same {
+                *t = None;
+            }
+            same
+        };
+        if dropped {
+            *self.me.write().unwrap() = None;
+            let _ = std::fs::remove_file(self.session_file());
+        }
     }
 
     /// Turns a failed API response into a readable reason, and records it in ui.log
@@ -534,24 +625,29 @@ impl State {
     }
 
     fn ensure_ready(&self) {
-        let mut done = self.init.lock().unwrap();
-        if !*done {
-            self.load_token();
-            *done = true;
+        // not held during the request below: a silent sign-in it may start sets `init` too
+        {
+            let mut done = self.init.lock().unwrap();
+            if !*done {
+                self.load_token();
+                *done = true;
+            }
         }
-        if self.token.read().unwrap().is_some() && self.me.read().unwrap().is_none() {
-            match self.api_call("GET", "/me", None) {
-                Ok((200, b)) => {
-                    if let Ok(v) = serde_json::from_slice::<Value>(&b) {
+        let Some(tok) = self.token.read().unwrap().clone() else { return };
+        if self.me.read().unwrap().is_some() {
+            return;
+        }
+        // an expired sign-in is renewed in here (api_send); a network failure keeps it for a retry
+        match self.api_call("GET", "/me", None) {
+            Ok((200, b)) => {
+                if let Ok(v) = serde_json::from_slice::<Value>(&b) {
+                    if v.get("id").is_some() {
                         *self.me.write().unwrap() = Some(v);
                     }
                 }
-                Ok((401, _)) => {
-                    *self.token.write().unwrap() = None;
-                    let _ = std::fs::remove_file(self.session_file());
-                }
-                _ => {}
             }
+            Ok((401, _)) => self.drop_token(&tok),
+            _ => {}
         }
     }
 
@@ -561,7 +657,16 @@ impl State {
         };
         let token = token.as_str();
         let prev = self.token.write().unwrap().replace(token.to_string());
-        match self.api_json("GET", "/me", None) {
+        // checks the new credential as it is: never by signing in again (that's what's going on)
+        let me = self
+            .api_send_with("GET", "/me", None, "application/json", true, false)
+            .and_then(|(s, b)| {
+                if !(200..300).contains(&s) {
+                    return Err(self.api_failure("GET", "/me", s, &b));
+                }
+                serde_json::from_slice::<Value>(&b).map_err(|_| "invalid JSON from SoundCloud".to_string())
+            });
+        match me {
             Ok(me) if me.get("id").is_some() => {
                 *self.me.write().unwrap() = Some(me);
                 if let Some(enc) = crate::dpapi::protect(token.as_bytes()) {
