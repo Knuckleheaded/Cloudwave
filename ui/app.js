@@ -1913,6 +1913,7 @@ function cycleRepeat() {
   S.set.repeat = { off: 'all', all: 'one', one: 'off' }[S.set.repeat] || 'off';
   paintRepeat();
   saveSettings();
+  renderQueuePanel(); // the Autoplay switch there says when Repeat all overrides it
 }
 function paintRepeat() {
   const b = $('#btn-repeat');
@@ -2282,11 +2283,32 @@ function renderNpInfo() {
     ...credits.map(([role, who, fn]) => h('div', { class: 'credit' }, h('div', { class: 'who' }, h('b', { text: who }), h('span', { text: role })), fn ? h('button', { class: 'btn small', text: 'View', onclick: fn }) : null)),
   );
 }
+// Settings → Autoplay, also where SoundCloud has it: under what's up next.
+function autoplayRow(after) {
+  const on = () => S.set.autoplay !== false;
+  const sub = h('span');
+  const sw = h('button', { class: 'switch', role: 'switch', 'aria-label': 'Autoplay station' });
+  const paint = () => {
+    sw.classList.toggle('on', on());
+    sw.setAttribute('aria-checked', String(on()));
+    sub.textContent = on() && S.set.repeat === 'all' ? 'Repeat all is on, so the queue loops instead.' : 'Hear similar songs when the queue ends.';
+  };
+  sw.onclick = () => {
+    S.set.autoplay = !on();
+    saveSettings();
+    paint();
+    if (on()) autoplayPrefetch(); else autoplayDrop();
+    renderQueuePanel();
+    if (after) after();
+  };
+  paint();
+  return h('div', { class: 'q-autoplay' }, h('div', { class: 'lbl' }, h('b', { text: 'Autoplay station' }), sub), sw);
+}
 function renderQueuePanel() {
   const q = S.queue, box = $('#np-queue');
   $('#np-qname').textContent = q.name ? `Next from: ${q.name}` : '';
   const items = q.order.slice(q.pos + 1, q.pos + 31);
-  if (!items.length) { box.replaceChildren(h('div', { class: 'np-queue-name', text: S.set.autoplay !== false && S.current ? 'Autoplay picks similar songs when this one ends.' : 'Nothing queued.' })); return; }
+  if (!items.length) { box.replaceChildren(h('div', { class: 'np-queue-name', text: S.set.autoplay !== false && S.current ? 'Autoplay picks similar songs when this one ends.' : 'Nothing queued.' }), autoplayRow()); return; }
   let autoShown = q.name === AUTO_NAME; // already playing autoplay: no divider needed
   box.replaceChildren(...items.flatMap((k, j) => {
     const t = q.tracks[k];
@@ -2295,7 +2317,7 @@ function renderQueuePanel() {
     if (autoShown || !q.auto || !q.auto.has(k)) return [row];
     autoShown = true;
     return [h('div', { class: 'q-auto-head' }, ic('sparkle'), h('b', { text: 'Autoplay' }), h('span', { text: 'similar songs' })), row];
-  }));
+  }), autoplayRow());
 }
 
 // media keys / Windows media overlay
@@ -3852,6 +3874,8 @@ const VIEWS = {
     const keep = uniqueItems(tracks.filter((t) => t && isTrack(t))).slice(0, 500);
     if (keep.length && S.me) el.append(h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: () => newPlaylistDialog(keep, true) }, ic('plus'), 'Save as playlist')));
     el.append(trackList(tracks, ctx, null, {}, (i) => playPos(base + i)));
+    // turning it off takes the autoplay songs out of the queue: list it again
+    el.append(h('div', { class: 'q-autoplay-page' }, autoplayRow(() => { if (S.route.v === 'queue') render(); })));
   },
 };
 
