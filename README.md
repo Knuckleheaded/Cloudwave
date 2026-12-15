@@ -26,8 +26,8 @@
 
 ### 🎧 Listening
 - **Ad-free playback**, sign in with any method (email code, password, Google, Apple)
-- **Spinning-cover** now-playing panel with an audio visualizer: a vinyl record, or just the cover art
-  (Settings → Appearance → Album art)
+- **Spinning-cover** now-playing panel with an audio visualizer: a vinyl record, just the cover art, or the
+  original square picture (Settings → Appearance → Album art); right-click the cover to **save or copy** it
 - **Audio quality setting**: Best available (AAC 256 kbps with Go+), Standard or Data saver
 - **16-band EQ** with presets from [squig.link](https://squig.link) and a limiter
 - **Adaptive colours** that follow the cover art
@@ -43,7 +43,7 @@
 - **Your stats** in Settings → Account: hours in Cloudwave, listening time, most played songs and artists (kept on your PC)
 - **Cloudwave Wrapped**: your year in music (minutes, day-by-day calendar, top artist, top songs) in your theme's
   colours, with a picture to save or copy
-- **Discord status**: "Listening to Cloudwave" with song, cover and a Listen button
+- **Discord status**: "Listening to" plus a name you choose, with song, cover and a Listen button
 - **Keeps playing in the tray** when you close the window (optional); right-click the icon for a mini player with
   progress bar, play/pause, previous/next and Exit
 - **Mini player** that stays on top of other windows, and **Start with Windows** (optional)
@@ -91,6 +91,7 @@
 - **Custom fonts**: any installed font or your own font file
 - **Transparency** slider for the theme's panels
 - Toggle glass panels, spinning cover, visualizer and background motion
+- **Your own keyboard shortcuts**: change any of them in Settings → Shortcuts, with Reset for each and Reset all
 
 </td>
 </tr>

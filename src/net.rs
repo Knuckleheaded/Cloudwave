@@ -1248,6 +1248,7 @@ impl State {
             ("POST", "/themeimg/prune") => self.r_themeimg_prune(req.body()),
             ("POST", "/theme-export") => self.r_theme_export(&req),
             ("POST", "/wrapped-export") => self.r_wrapped_export(&req),
+            ("POST", "/art-export") => self.r_art_export(&req),
             ("GET", "/usage") => json_resp(200, &crate::usage::sample()),
             ("GET", "/userfont") => self.r_font_get(),
             ("POST", "/font") => self.r_font_put(req.body()),
@@ -1998,7 +1999,34 @@ impl State {
         if !ok {
             return err(400, "not a theme");
         }
-        save_to_downloads(&safe_file_stem(&query_param(req, "name").unwrap_or_default()), "cwtheme", body)
+        save_to_downloads(&safe_file_stem(&query_param(req, "name").unwrap_or_default(), "Cloudwave theme"), "cwtheme", body)
+    }
+
+    /// Saves a cover picture to Downloads and shows it in Explorer. The picture is fetched here,
+    /// only from SoundCloud's image CDN (the hosts /img allows), and it must really be an image:
+    /// its file type comes from its first bytes, never from the request.
+    fn r_art_export(&self, req: &Request<Vec<u8>>) -> Resp {
+        let Some(u) = query_param(req, "u").and_then(|u| Url::parse(&u).ok()) else {
+            return err(400, "bad url");
+        };
+        if !image_host_ok(&u) {
+            return err(403, "host not allowed");
+        }
+        let (s, _, b) = match self.get_bytes(u.as_str(), 16 << 20) {
+            Ok(x) => x,
+            Err(e) => return err(502, &e),
+        };
+        let Some(ct) = (if s == 200 { sniff_image(&b) } else { None }) else {
+            return err(502, "not an image");
+        };
+        let ext = match ct {
+            "image/png" => "png",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            "image/avif" => "avif",
+            _ => "jpg",
+        };
+        save_to_downloads(&safe_file_stem(&query_param(req, "name").unwrap_or_default(), "Cover"), ext, &b)
     }
 
     /// Saves a Wrapped share picture (a PNG drawn by the UI) to Downloads and shows it in Explorer.
@@ -2111,12 +2139,22 @@ fn theme_img_type(b: &[u8]) -> Option<&'static str> {
 }
 
 /// Letters, digits, space, dash and underscore only; never empty, never a reserved device name.
-fn safe_file_stem(s: &str) -> String {
-    let cleaned: String = s.chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')).take(40).collect();
-    let cleaned = cleaned.trim().to_string();
-    let reserved = ["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"];
-    if cleaned.is_empty() || reserved.iter().any(|r| r.eq_ignore_ascii_case(&cleaned)) {
-        "Cloudwave theme".to_string()
+/// A file name (without extension) made of letters, digits, spaces, '-' and '_' only, at most 60
+/// characters; `fallback` when nothing is left or it's a name Windows reserves for a device.
+fn safe_file_stem(s: &str, fallback: &str) -> String {
+    let cleaned: String = s.chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')).take(60).collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let device = |n: &str| {
+        let u = n.to_uppercase();
+        matches!(u.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || ((u.starts_with("COM") || u.starts_with("LPT")) && {
+                let rest: Vec<char> = u.chars().skip(3).collect();
+                // COM1-9, LPT1-9 and their superscript forms (COM¹, COM², COM³) are all reserved
+                rest.len() == 1 && matches!(rest[0], '0'..='9' | '¹' | '²' | '³')
+            })
+    };
+    if cleaned.is_empty() || device(&cleaned) {
+        fallback.to_string()
     } else {
         cleaned
     }
@@ -2299,10 +2337,17 @@ mod tests {
         assert_eq!(theme_img_type(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
         assert_eq!(theme_img_type(b"<svg onload=x>"), None);
         assert_eq!(theme_img_type(b"\x89PNG\r\n\x1a\n"), None);
-        assert_eq!(safe_file_stem("Toxic Lime"), "Toxic Lime");
-        assert_eq!(safe_file_stem("..\\..\\Windows\\evil\".exe"), "Windowsevilexe");
-        assert_eq!(safe_file_stem("con"), "Cloudwave theme");
-        assert_eq!(safe_file_stem("  "), "Cloudwave theme");
-        assert_eq!(safe_file_stem(&"x".repeat(100)).len(), 40);
+        let th = |s: &str| safe_file_stem(s, "Cloudwave theme");
+        assert_eq!(th("Toxic Lime"), "Toxic Lime");
+        assert_eq!(th("..\\..\\Windows\\evil\".exe"), "Windowsevilexe");
+        assert_eq!(th("con"), "Cloudwave theme");
+        assert_eq!(th(" Com7 "), "Cloudwave theme");
+        assert_eq!(th("COM¹"), "Cloudwave theme");
+        assert_eq!(th("lpt"), "lpt");
+        assert_eq!(th("COM10"), "COM10");
+        assert_eq!(th("  "), "Cloudwave theme");
+        assert_eq!(th(&"x".repeat(100)).len(), 60);
+        assert_eq!(safe_file_stem("Artist - Song: Remix / Edit?", "Cover"), "Artist - Song Remix Edit");
+        assert_eq!(safe_file_stem("???", "Cover"), "Cover");
     }
 }

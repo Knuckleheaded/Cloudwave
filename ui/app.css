@@ -64,6 +64,16 @@
   --font-display: "Bahnschrift", "Agency FB", var(--font);
 }
 
+/* Scenecore — hot pink and lime on black, zebra stripes, sticker-style titles */
+[data-theme="scenecore"] {
+  --bg: #0b0a0d; --bg-2: rgba(22, 19, 26, .84); --bg-3: rgba(255, 47, 163, .08); --bg-4: rgba(255, 47, 163, .17); --solid: #16131a;
+  --fg: #fff0fa; --fg-dim: #d6a9c6; --fg-mute: #8a6a80;
+  --accent: #ff2fa3; --accent-2: #7dff3a; --accent-fg: #0b0a0d;
+  --ok: #7dff3a; --border: rgba(255, 47, 163, .2);
+  --star: #2de2ff; --star-glow: rgba(45, 226, 255, .85); --star-off: rgba(255, 240, 250, .15); --check-fg: #0b0a0d;
+  --radius: 10px; --radius-sm: 6px;
+}
+
 /* ============================================================================================
    Base
    ============================================================================================ */
@@ -130,6 +140,13 @@ body.eco-bg:not(.focused) .disc, body.eco-bg:not(.focused) .mini-disc, body.eco-
 [data-theme="cyberpunk"] #ambient .scan { display: block; position: absolute; inset: 0; background: repeating-linear-gradient(0deg, rgba(5,217,232,.035) 0 1px, transparent 1px 3px); }
 [data-theme="cyberpunk"] #ambient .b1 { --c: 255, 42, 109; opacity: .14; }
 [data-theme="cyberpunk"] #ambient .b2 { background: radial-gradient(closest-side, rgba(5,217,232,.8), transparent); opacity: .12; }
+/* zebra stripes: two static layers of uneven diagonal bands (painted once, never animated) */
+[data-theme="scenecore"] #ambient .scan { display: block; position: absolute; inset: 0; background:
+  repeating-linear-gradient(118deg, rgba(255,255,255,.05) 0 16px, transparent 16px 44px, rgba(255,255,255,.035) 44px 52px, transparent 52px 90px),
+  repeating-linear-gradient(62deg, transparent 0 70px, rgba(255,255,255,.025) 70px 84px); }
+[data-theme="scenecore"] #ambient .b1 { --c: 255, 47, 163; opacity: .2; }
+[data-theme="scenecore"] #ambient .b2 { background: radial-gradient(closest-side, rgba(125,255,58,.7), transparent); opacity: .1; }
+[data-theme="scenecore"] #ambient .b3 { background: radial-gradient(closest-side, rgba(45,226,255,.7), transparent); opacity: .08; }
 
 /* window resize grips (frameless window) */
 .rz { position: fixed; z-index: 1000; }
@@ -352,6 +369,8 @@ body.see-through .searchbox:hover { background: color-mix(in srgb, color-mix(in 
 .pill.ok { color: var(--ok); }
 .section-title { font-family: var(--font-display); font-size: 24px; font-weight: 800; letter-spacing: -.4px; margin: 26px 0 14px; display: flex; align-items: baseline; justify-content: space-between; }
 [data-theme="cyberpunk"] .section-title { text-transform: uppercase; letter-spacing: 2px; color: var(--accent); }
+[data-theme="scenecore"] .section-title, [data-theme="scenecore"] .shelf-titles h2 { color: var(--accent-2); text-shadow: 2px 2px 0 rgba(255, 47, 163, .6); }
+[data-theme="scenecore"] .hero-title, [data-theme="scenecore"] .profile-name { text-shadow: 3px 3px 0 var(--accent); }
 .greeting { font-family: var(--font-display); font-size: 34px; font-weight: 900; letter-spacing: -1px; margin: 8px 0 18px; }
 .greeting span { background: linear-gradient(90deg, var(--accent), var(--accent-2)); -webkit-background-clip: text; background-clip: text; color: transparent; }
 
@@ -458,6 +477,11 @@ body.no-spin .disc, body.no-spin .imm-disc, body.no-spin .mini-disc { animation:
 @keyframes spin { to { transform: rotate(360deg); } }
 /* "New" album art: just the cover (still round and spinning), without the record's grooves and centre hole */
 body.art-cover .grooves, body.art-cover .spindle { display: none; }
+/* "Square" album art: the original square picture with slightly rounded corners. It never spins
+   (applyAppearance also sets no-spin), and the visualizer draws a square ring around it. */
+body.art-square .grooves, body.art-square .spindle { display: none; }
+body.art-square .disc, body.art-square .imm-disc, body.art-square .mini-disc { border-radius: var(--radius-sm); animation: none; }
+body.art-square .mini-disc { border-radius: 6px; }
 .np-title-row { display: flex; align-items: center; gap: 10px; }
 .np-titles { min-width: 0; flex: 1; }
 .np-title { font-family: var(--font-display); font-size: 24px; font-weight: 800; letter-spacing: -.4px; white-space: nowrap; overflow: hidden; }
@@ -815,8 +839,23 @@ textarea.field { height: 130px; padding: 10px 12px; width: 100%; resize: vertica
 .stat-num { flex: none; font-size: 12px; color: var(--fg-dim); font-variant-numeric: tabular-nums; }
 .stat-empty { font-size: 12.5px; color: var(--fg-mute); margin: 4px 4px 0; }
 @media (max-width: 900px) { .stat-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } .stat-cols { grid-template-columns: 1fr; } }
-.kbd-list { display: grid; grid-template-columns: auto 1fr; gap: 8px 18px; font-size: 13px; }
-.kbd-list kbd { font: 12px Consolas, monospace; padding: 2px 7px; border-radius: 5px; background: var(--bg-3); border: 1px solid var(--border); justify-self: start; }
+/* Keyboard shortcuts settings: name · key (click to change) · Reset when changed */
+.keys-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.keys-head .btn[hidden] { display: none; }
+.keys-note { min-height: 1.5em; color: var(--accent); margin: 4px 0 6px; }
+.keys-list { display: flex; flex-direction: column; }
+.key-row { display: grid; grid-template-columns: minmax(0, 1fr) auto 64px; align-items: center; gap: 12px; padding: 5px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+.key-row:last-child { border-bottom: 0; }
+.key-row.changed .key-lbl { font-weight: 700; }
+.key-chip { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; min-width: 120px; min-height: 30px; padding: 3px 6px; border-radius: 8px; border: 1px solid transparent; }
+button.key-chip:hover { background: var(--bg-3); border-color: var(--border); }
+.key-chip kbd { font: 12px Consolas, monospace; padding: 2px 7px; border-radius: 5px; background: var(--bg-3); border: 1px solid var(--border); white-space: nowrap; }
+.key-chip.none span { color: var(--fg-mute); font-style: italic; }
+.key-chip.capturing { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); font-weight: 700; }
+.key-chip.fixed { cursor: default; }
+.key-reset { justify-self: end; }
+.key-reset[hidden] { display: none; }
+.searchbox kbd[hidden] { display: none; }
 
 /* ============================================================================================
    Track row ⋯ button
@@ -1067,12 +1106,13 @@ body.no-motion .cp, body.no-motion .cp.out { animation: none; }
 .hero-sub .linky:hover { text-decoration: underline; }
 .iconbtn.savebtn.on { color: var(--accent); }
 
-.profile-head { position: relative; padding: 0 28px 22px; background: linear-gradient(180deg, rgba(var(--hero, var(--dyn)), .7), rgba(var(--hero, var(--dyn)), .06) 90%, transparent); overflow: hidden; }
+/* clipped sideways only: clipping the bottom too cut the picture's shadow off in a straight line */
+.profile-head { position: relative; padding: 0 28px 22px; background: linear-gradient(180deg, rgba(var(--hero, var(--dyn)), .7), rgba(var(--hero, var(--dyn)), .06) 90%, transparent); overflow-x: clip; }
 .profile-head:not(.has-banner) { padding-top: 70px; }
 .profile-banner { width: calc(100% + 56px); margin: 0 -28px; height: 210px; object-fit: cover; display: block; mask-image: linear-gradient(180deg, #000 55%, transparent); -webkit-mask-image: linear-gradient(180deg, #000 55%, transparent); }
 .profile-head.has-banner .profile-main { margin-top: -96px; }
 .profile-main { position: relative; display: flex; align-items: flex-end; gap: 26px; }
-.profile-av { width: 196px; height: 196px; border-radius: 50%; object-fit: cover; flex: none; background: var(--bg-4); box-shadow: 0 18px 60px rgba(0,0,0,.55), 0 0 0 4px color-mix(in srgb, var(--bg) 70%, transparent); }
+.profile-av { width: 196px; height: 196px; border-radius: 50%; object-fit: cover; flex: none; background: var(--bg-4); box-shadow: 0 14px 40px rgba(0,0,0,.4), 0 0 0 4px color-mix(in srgb, var(--bg) 70%, transparent); }
 .profile-meta { min-width: 0; padding-bottom: 6px; }
 .profile-meta .verified { display: inline-grid; color: #38a1ff; margin-left: 4px; }
 .profile-meta .verified .ic { width: 18px; height: 18px; }

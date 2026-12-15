@@ -115,11 +115,16 @@ function pathOf(href) {
 // =============================================================================================
 // Track helpers
 // =============================================================================================
-function artUrl(u, size) {
+// The CDN address of a picture in another size (as SoundCloud gives it, not through /img).
+function artRaw(u, size) {
   if (!u || typeof u !== 'string') return '';
   // Generated mix covers (al.sndcdn.com/labs-…) only accept pixel sizes; named ones give HTTP 400.
-  if (/^https:\/\/al\.sndcdn\.com\/labs-/.test(u)) size = { large: 't120x120', crop: 't500x500', small: 't67x67', badge: 't67x67', tiny: 't67x67', mini: 't67x67' }[size] || size;
-  return '/img?u=' + enc(u.replace(/-(large|t\d+x\d+|crop|original|small|badge|tiny|mini)\.(jpg|png|webp)/, `-${size}.$2`));
+  if (/^https:\/\/al\.sndcdn\.com\/labs-/.test(u)) size = { large: 't120x120', crop: 't500x500', small: 't67x67', badge: 't67x67', tiny: 't67x67', mini: 't67x67', original: 't500x500' }[size] || size;
+  return u.replace(/-(large|t\d+x\d+|crop|original|small|badge|tiny|mini)\.(jpg|png|webp)/, `-${size}.$2`);
+}
+function artUrl(u, size) {
+  const r = artRaw(u, size);
+  return r ? '/img?u=' + enc(r) : '';
 }
 const tArt = (t, size = 't300x300') => artUrl(t && (t.artwork_url || (t.user && t.user.avatar_url)), size);
 const tArtist = (t) => (t && ((t.publisher_metadata && t.publisher_metadata.artist) || (t.user && t.user.username))) || '';
@@ -241,6 +246,7 @@ const THEMES = [
   { id: 'frappe', name: 'Catppuccin Frappé', sub: 'Catppuccin', sw: ['#232634', '#303446', '#ca9ee6', '#f4b8e4'], base: { m: 'dark', r: 14, c: { bg: '#232634', surface: '#303446', text: '#c6d0f5', accent: '#ca9ee6', accent2: '#f4b8e4', star: '#e5c890' } } },
   { id: 'latte', name: 'Catppuccin Latte', sub: 'Catppuccin (light)', sw: ['#dce0e8', '#eff1f5', '#8839ef', '#ea76cb'], base: { m: 'light', r: 14, c: { bg: '#dce0e8', surface: '#eff1f5', text: '#4c4f69', accent: '#8839ef', accent2: '#ea76cb', star: '#df8e1d' } } },
   { id: 'cyberpunk', name: 'Cyberpunk', sub: 'Neon / Night City', sw: ['#04040a', '#05d9e8', '#fcee0a', '#ff2a6d'], base: { m: 'dark', r: 2, c: { bg: '#04040a', surface: '#0a0a16', text: '#e6fbff', accent: '#fcee0a', accent2: '#ff2a6d', star: '#fcee0a' } } },
+  { id: 'scenecore', name: 'Scenecore', sub: 'Hot pink, lime and zebra', sw: ['#0b0a0d', '#ff2fa3', '#7dff3a', '#2de2ff'], base: { m: 'dark', r: 10, c: { bg: '#0b0a0d', surface: '#16131a', text: '#fff0fa', accent: '#ff2fa3', accent2: '#7dff3a', star: '#2de2ff' } } },
   // Cloudwave originals: built from 6 colours through the same path as custom themes (derive).
   ...[
     ['toxic', 'Toxic Lime', 'Acid green on black', 'dark', 14, '#0a0f0a', '#121a12', '#e8ffe8', '#9dff00', '#00ffa2', '#ffe600'],
@@ -403,6 +409,114 @@ function parseThemeFile(txt) {
   const image = dataUrlToBlob(j.image);
   return image ? { t, image } : null;
 }
+// ---- Keyboard shortcuts --------------------------------------------------------------------
+// A shortcut is stored as a chord: the modifiers in a fixed order, then the physical key's
+// KeyboardEvent.code, e.g. "Ctrl+Shift+ArrowRight" (so digits work on layouts where they need
+// Shift). Only changed shortcuts are saved, in S.set.keys (action → its chords; [] = none, after
+// its key was given to another action). `any`: also works while typing in a box (only with Ctrl
+// or Alt held) and while a dialog is open; `once`: holding the key down doesn't repeat it.
+const KEY_ACTIONS = [
+  { id: 'play', label: 'Play / pause', keys: ['Space'] },
+  { id: 'seekFwd', label: 'Seek forward 5 s', keys: ['ArrowRight'] },
+  { id: 'seekBack', label: 'Seek back 5 s', keys: ['ArrowLeft'] },
+  { id: 'seekFwdBig', label: 'Seek forward 30 s', keys: ['Shift+ArrowRight'] },
+  { id: 'seekBackBig', label: 'Seek back 30 s', keys: ['Shift+ArrowLeft'] },
+  { id: 'volUp', label: 'Volume up', keys: ['ArrowUp'] },
+  { id: 'volDown', label: 'Volume down', keys: ['ArrowDown'] },
+  { id: 'next', label: 'Next track', keys: ['Ctrl+ArrowRight'] },
+  { id: 'prev', label: 'Previous track', keys: ['Ctrl+ArrowLeft'] },
+  ...[1, 2, 3, 4, 5].map((n) => ({ id: 'rate' + n, label: `Rate ${n} star${n > 1 ? 's' : ''}`, keys: ['Digit' + n, 'Numpad' + n] })),
+  { id: 'rate0', label: 'Clear rating', keys: ['Digit0', 'Numpad0'] },
+  { id: 'like', label: 'Like / unlike', keys: ['KeyL'] },
+  { id: 'repost', label: 'Repost / remove repost', keys: ['KeyR'], once: true },
+  { id: 'comment', label: 'Comment at this moment', keys: ['KeyC'] },
+  { id: 'shuffle', label: 'Shuffle', keys: ['KeyS'] },
+  { id: 'repeat', label: 'Repeat mode', keys: ['Ctrl+KeyR'], once: true },
+  { id: 'mute', label: 'Mute', keys: ['KeyM'] },
+  { id: 'immersive', label: 'Immersive mode', keys: ['KeyF'] },
+  { id: 'np', label: 'Show / hide now-playing panel', keys: ['KeyQ'] },
+  { id: 'search', label: 'Search', keys: ['Ctrl+KeyK'], any: true },
+  { id: 'settings', label: 'Settings', keys: ['Ctrl+Comma'], any: true },
+  { id: 'back', label: 'Back', keys: ['Alt+ArrowLeft'], any: true },
+  { id: 'fwd', label: 'Forward', keys: ['Alt+ArrowRight'], any: true },
+];
+const KEY_BY_ID = new Map(KEY_ACTIONS.map((a) => [a.id, a]));
+const CHORD_RE = /^(Ctrl\+)?(Alt\+)?(Shift\+)?[A-Za-z0-9]{1,30}$/;
+// Keys that can't be shortcuts: Esc always closes things and Tab moves between controls; media
+// and volume keys are already handled by Windows and Cloudwave; Alt+F4 closes the window anyway.
+const keyBlocked = (k) => /(^|\+)(Escape|Tab)$/.test(k) || /(^|\+)(Media|AudioVolume|Launch)\w*$/.test(k) || k === 'Alt+F4';
+function sanitizeKeys(o) {
+  const out = {};
+  if (!o || typeof o !== 'object') return out;
+  for (const a of KEY_ACTIONS) {
+    const v = o[a.id];
+    if (Array.isArray(v)) out[a.id] = [...new Set(v.filter((k) => typeof k === 'string' && CHORD_RE.test(k) && !keyBlocked(k)))].slice(0, 4);
+  }
+  return out;
+}
+// The chord a key press makes; '' for a modifier on its own or while an IME is composing.
+function chordOf(e) {
+  const c = e.code;
+  if (!c || e.isComposing || e.keyCode === 229 || /^(Control|Shift|Alt|Meta|OS)(Left|Right)?$/.test(c)) return '';
+  return (e.ctrlKey ? 'Ctrl+' : '') + (e.altKey ? 'Alt+' : '') + (e.shiftKey ? 'Shift+' : '') + c;
+}
+
+const keysOf = (id) => S.set.keys[id] || KEY_BY_ID.get(id).keys;
+const sameKeys = (a, b) => a.length === b.length && a.every((k, i) => k === b[i]);
+const keyChanged = (id) => !sameKeys(keysOf(id), KEY_BY_ID.get(id).keys);
+let keyMapCache = null, keyCapturing = false;
+// chord → action; if a chord somehow appears twice (an edited settings file), the first wins
+function keyMap() {
+  if (keyMapCache) return keyMapCache;
+  keyMapCache = new Map();
+  for (const a of KEY_ACTIONS) for (const k of keysOf(a.id)) if (!keyMapCache.has(k)) keyMapCache.set(k, a);
+  return keyMapCache;
+}
+function setKeys(id, list) {
+  if (sameKeys(list, KEY_BY_ID.get(id).keys)) delete S.set.keys[id];
+  else S.set.keys[id] = list;
+}
+function keysChanged() {
+  keyMapCache = null;
+  saveSettings();
+  paintKeyHints();
+}
+// What's printed on the key. The keyboard layout's own names are used when Windows gives them
+// (the key at Q is “A” on a French keyboard); otherwise US names. Digit keys always show their
+// digit, which every layout prints on them (a French layout would call them “&”, “é”, …).
+let keyLayout = null;
+const KEY_NAMES = { Space: 'Space', ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓', Comma: ',', Period: '.', Slash: '/', Backslash: '\\', IntlBackslash: '\\', Semicolon: ';', Quote: '\'', BracketLeft: '[', BracketRight: ']', Minus: '-', Equal: '=', Backquote: '`', Enter: 'Enter', Backspace: 'Backspace', Delete: 'Delete', Insert: 'Insert', Home: 'Home', End: 'End', PageUp: 'Page Up', PageDown: 'Page Down', CapsLock: 'Caps Lock', ContextMenu: 'Menu', Pause: 'Pause', ScrollLock: 'Scroll Lock', PrintScreen: 'Print Screen', NumLock: 'Num Lock', NumpadAdd: 'Num +', NumpadSubtract: 'Num -', NumpadMultiply: 'Num *', NumpadDivide: 'Num /', NumpadDecimal: 'Num .', NumpadEnter: 'Num Enter', BrowserBack: 'Browser Back', BrowserForward: 'Browser Forward' };
+const LAYOUT_KEY = /^(Key[A-Z]|Comma|Period|Slash|Backslash|IntlBackslash|Semicolon|Quote|BracketLeft|BracketRight|Minus|Equal|Backquote)$/;
+function keyName(code) {
+  const l = keyLayout && LAYOUT_KEY.test(code) ? keyLayout.get(code) : '';
+  if (l && l.trim()) return l.toUpperCase();
+  let m;
+  if ((m = /^Key([A-Z])$/.exec(code))) return m[1];
+  if ((m = /^Digit(\d)$/.exec(code))) return m[1];
+  if ((m = /^Numpad(\d)$/.exec(code))) return 'Num ' + m[1];
+  return KEY_NAMES[code] || code;
+}
+const chordLabel = (k, sep = ' + ') => { const p = k.split('+'); return [...p.slice(0, -1), keyName(p[p.length - 1])].join(sep); };
+const keyHint = (id) => { const k = keysOf(id)[0]; return k ? ` (${chordLabel(k, '+')})` : ''; };
+// Tooltips and the search box's hint follow the shortcuts as they're set.
+function paintKeyHints() {
+  $('#btn-shuffle').title = 'Shuffle' + keyHint('shuffle');
+  $('#btn-play').title = 'Play' + keyHint('play');
+  $('#btn-mute').title = 'Mute' + keyHint('mute');
+  $('#btn-immersive').title = 'Immersive mode' + keyHint('immersive');
+  const kb = $('.searchbox kbd'), k = keysOf('search')[0];
+  kb.textContent = k ? chordLabel(k, ' ') : '';
+  kb.hidden = !k;
+  paintRepeat();
+  paintReposts();
+  paintCommentBtn();
+}
+function loadKeyLayout() {
+  try {
+    if (navigator.keyboard && navigator.keyboard.getLayoutMap) navigator.keyboard.getLayoutMap().then((m) => { keyLayout = m; paintKeyHints(); }, () => {});
+  } catch { /* not available: US names */ }
+}
+
 const FONTS = ['Segoe UI Variable Text', 'Segoe UI', 'Bahnschrift', 'Cascadia Code', 'Consolas', 'Georgia', 'Trebuchet MS', 'Verdana', 'Candara', 'Corbel', 'Franklin Gothic Medium', 'Arial Black', 'Ink Free', 'Segoe Print', 'Comic Sans MS'];
 
 const DEFAULTS = { theme: 'midnight', font: 'Segoe UI Variable Text', scale: 1, glass: true, adaptive: true, spin: true, viz: true, vizFps: 30, ecoBg: true, motion: true, volume: 0.8, muted: false, shuffle: false, repeat: 'off', npOpen: true, discord: false, discordId: '', quality: 'best', updates: true, starBlink: true, see: 0, comments: true, cmLive: true, autoplay: true, tray: true, art: 'disc', sbw: 300, sbRail: false, xfade: 0, xfSmart: true, level: false, speed: 1, keepPitch: false, reverb: 0, rateShuffle: false, autostart: false, usage: false };
@@ -424,6 +538,7 @@ const S = {
   current: null, history: [], hpos: -1, route: { v: 'home' }, autoplay: false,
   plPhoto: new Map(), // your playlist id → its photo on SoundCloud ('' = none)
 };
+S.set.keys = sanitizeKeys(S.set.keys); // a fresh object, never shared with what was read
 S.customThemes = (Array.isArray(store.get('cw.themes', [])) ? store.get('cw.themes', []) : []).map(sanitizeTheme).filter(Boolean).slice(0, 60);
 // Tidy up pictures left behind by themes that no longer exist (e.g. the app closed mid-save).
 // Only when the theme list was actually read, so a storage hiccup can never wipe them.
@@ -442,8 +557,9 @@ async function applyAppearance() {
   applyThemeVars();
   b.classList.toggle('no-glass', !S.set.glass);
   b.classList.toggle('no-adaptive', !S.set.adaptive);
-  b.classList.toggle('no-spin', !S.set.spin);
+  b.classList.toggle('no-spin', !S.set.spin || S.set.art === 'square'); // a square picture never spins
   b.classList.toggle('art-cover', S.set.art === 'cover');
+  b.classList.toggle('art-square', S.set.art === 'square');
   b.classList.toggle('no-motion', !S.set.motion);
   b.classList.toggle('no-star-blink', S.set.starBlink === false);
   const see = Math.round(num(S.set.see, 0, 90, 0));
@@ -888,10 +1004,10 @@ function repostBlock(x) {
 const isReposted = (x) => !!(x && x.id && S.reposts.has(repostKey(x)));
 function paintReposts() {
   const t = S.current, b = $('#btn-repost');
-  const why = t ? repostBlock(t) : 'Repost (R)';
+  const why = t ? repostBlock(t) : '';
   b.disabled = !t || !!why;
   b.classList.toggle('on', !why && isReposted(t));
-  b.title = !t ? 'Repost (R)' : why || (isReposted(t) ? 'Remove repost (R)' : 'Repost (R)');
+  b.title = why || (t && isReposted(t) ? 'Remove repost' : 'Repost') + keyHint('repost');
   $$('[data-repost]').forEach((x) => { const on = S.reposts.has(x.dataset.repost); x.classList.toggle('on', on); x.title = on ? 'Remove repost' : 'Repost'; });
 }
 // a repost button for a playlist/album page; null if it can't be reposted
@@ -1785,11 +1901,9 @@ function playFrom(tracks, i, ctx) {
   const from = all.indexOf(tracks[i]);
   const first = from >= 0 ? all.slice(from).find(playable) : null;
   const start = first ? list.indexOf(first) : 0;
-  const q = S.queue;
-  q.tracks = list.slice();
-  q.name = (ctx && ctx.name) || '';
-  q.route = (ctx && ctx.route) || null;
-  q.order = list.map((_, k) => k);
+  // a new queue object: nothing of the old one (its autoplay songs, an autoplay fetch still
+  // under way) carries over into this one
+  const q = S.queue = { name: (ctx && ctx.name) || '', route: (ctx && ctx.route) || null, tracks: list.slice(), order: list.map((_, k) => k), pos: 0 };
   if (S.set.shuffle) { q.order = shuffled(q.order.filter((k) => k !== start)); q.order.unshift(start); q.pos = 0; }
   else q.pos = start;
   $('#np-ctx').textContent = q.name || 'Your queue';
@@ -1847,16 +1961,18 @@ function next(auto) {
 // station for the last song comes first; SoundCloud's related songs are the fallback.
 const AUTO_NAME = 'Autoplay · similar songs';
 const AUTO_BATCH = 25;
-let autoBusy = null;
+let autoBusy = null, autoBusyQ = null; // the fetch under way, and the queue it's for
 function autoplayPrefetch() {
   const q = S.queue;
   if (S.set.autoplay !== false && S.set.repeat !== 'all' && q.order.length && q.pos >= q.order.length - 1) autoplayMore();
 }
 function autoplayMore() {
-  if (autoBusy) return autoBusy;
   const q = S.queue, seed = S.current;
+  // one fetch per queue at a time; one still running for an older queue doesn't hold up this one
+  if (autoBusy && autoBusyQ === q) return autoBusy;
   if (!seed || !seed.id || !S.me) return Promise.resolve(false);
-  autoBusy = (async () => {
+  autoBusyQ = q;
+  const p = autoBusy = (async () => {
     const have = new Set(q.tracks.map((t) => Number(t && t.id)));
     const sid = Number(seed.id);
     for (const p of [`/stations/soundcloud:track-stations:${sid}/tracks?limit=50`, `/tracks/${sid}/related?limit=50`]) {
@@ -1878,8 +1994,8 @@ function autoplayMore() {
       return true;
     }
     return false;
-  })().catch(() => false).finally(() => { autoBusy = null; });
-  return autoBusy;
+  })().catch(() => false).finally(() => { if (autoBusy === p) autoBusy = autoBusyQ = null; });
+  return p;
 }
 // Turning autoplay off takes its upcoming songs out of the queue.
 function autoplayDrop() {
@@ -1903,7 +2019,13 @@ function setShuffle(on) {
   if (q.order.length) {
     const cur = q.order[q.pos];
     if (on) { const rest = shuffled(q.order.filter((k) => k !== cur)); q.order = [cur, ...rest]; q.pos = 0; }
-    else { q.order = q.tracks.map((_, k) => k); q.pos = Math.max(0, cur); }
+    else {
+      // back to list order, keeping only songs still in the queue (not autoplay songs taken out
+      // when autoplay was turned off, nor songs skipped as unplayable)
+      const keep = new Set(q.order);
+      q.order = q.tracks.map((_, k) => k).filter((k) => keep.has(k));
+      q.pos = Math.max(0, q.order.indexOf(cur));
+    }
   }
   $('#btn-shuffle').classList.toggle('on', on);
   saveSettings();
@@ -1919,7 +2041,7 @@ function paintRepeat() {
   const b = $('#btn-repeat');
   b.classList.toggle('on', S.set.repeat !== 'off');
   b.classList.toggle('one', S.set.repeat === 'one');
-  b.title = { off: 'Enable repeat', all: 'Repeat one', one: 'Disable repeat' }[S.set.repeat];
+  b.title = ({ off: 'Enable repeat', all: 'Repeat one', one: 'Disable repeat' }[S.set.repeat] || 'Enable repeat') + keyHint('repeat');
 }
 function playNext(t) {
   if (drmOnly(t)) return toast(`“${t.title}” is ${DRM_NOTE}`);
@@ -2448,6 +2570,26 @@ function drawRing(cv) {
   x.strokeStyle = cachedGrad(cv, x, (x) => { const g = x.createLinearGradient(0, 0, W, W); g.addColorStop(0, TC.a); g.addColorStop(1, TC.b); return g; });
   x.lineCap = 'round'; x.lineWidth = W / 150;
   x.beginPath();
+  if (S.set.art === 'square') {
+    // square album art: bars stand out from the edges of a square instead of a circle, spread
+    // evenly round it clockwise from the top middle (mirrored left/right, like the ring)
+    const per = 8 * r0;
+    for (let i = 0; i < n; i++) {
+      const v = bands[i < n / 2 ? i : n - 1 - i];
+      const len = 4 + Math.pow(v, 1.5) * W * 0.11;
+      const d = ((i + 0.5) / n) * per;
+      let px, py, nx = 0, ny = 0;
+      if (d < r0) { px = d; py = -r0; ny = -1; }
+      else if (d < 3 * r0) { px = r0; py = d - 2 * r0; nx = 1; }
+      else if (d < 5 * r0) { px = 4 * r0 - d; py = r0; ny = 1; }
+      else if (d < 7 * r0) { px = -r0; py = 6 * r0 - d; nx = -1; }
+      else { px = d - 8 * r0; py = -r0; ny = -1; }
+      x.moveTo(c + px, c + py);
+      x.lineTo(c + px + nx * len, c + py + ny * len);
+    }
+    x.stroke();
+    return;
+  }
   for (let i = 0; i < n; i++) {
     const v = bands[i < n / 2 ? i : n - 1 - i];
     const len = 4 + Math.pow(v, 1.5) * W * 0.11;
@@ -2613,7 +2755,7 @@ function paintCommentBtn() {
   const t = S.current, b = $('#btn-comment');
   const off = !t || !S.me || t.commentable === false;
   b.disabled = off;
-  b.title = t && t.commentable === false ? 'Comments are turned off for this song' : 'Comment at this moment (C)';
+  b.title = t && t.commentable === false ? 'Comments are turned off for this song' : 'Comment at this moment' + keyHint('comment');
   b.classList.toggle('on', !!CM.composer);
 }
 // The composer opens on the bar at the moment you're at, like a comment that's about to land
@@ -4076,6 +4218,54 @@ function playlistMenu(e, p) {
     p.permalink_url ? menuItem('ext', 'Open on SoundCloud', () => sendIpc('open:' + p.permalink_url)) : null,
   ]);
 }
+// Right-click the playing song's cover (now-playing panel, player bar, immersive mode): save the
+// full-size picture to Downloads, or copy it. SoundCloud's largest size comes first; covers that
+// don't have it fall back to 500×500.
+const coverSrc = (t) => (t && (t.artwork_url || (t.user && t.user.avatar_url))) || '';
+const COVER_SIZES = ['original', 't500x500'];
+function coverMenu(e) {
+  const t = S.current;
+  if (!coverSrc(t)) return;
+  showMenu(e, [
+    menuItem('download', 'Save image', () => saveCover(t)),
+    menuItem('copy', 'Copy image', () => copyCover(t)),
+  ]);
+}
+async function saveCover(t) {
+  const src = coverSrc(t), name = enc([tArtist(t), t.title].filter(Boolean).join(' - '));
+  let why = 'save failed';
+  for (const size of COVER_SIZES) {
+    try {
+      const r = await fetch(`/art-export?u=${enc(artRaw(src, size))}&name=${name}`, { method: 'POST' });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok) { toast(`Saved “${j.file}” to your Downloads`); return; }
+      why = j.error || why;
+    } catch (e) { why = e.message || why; }
+  }
+  toast('Couldn’t save the picture: ' + why, true);
+}
+function copyCover(t) {
+  // the clipboard is asked right away (while the click still counts) and given the picture
+  // once it has been fetched and turned into a PNG, the only picture type it takes
+  const png = (async () => {
+    let blob = null;
+    for (const size of COVER_SIZES) {
+      const r = await fetch(artUrl(coverSrc(t), size)).catch(() => null);
+      if (r && r.ok) { blob = await r.blob(); break; }
+    }
+    if (!blob) throw new Error('download failed');
+    const bmp = await createImageBitmap(blob);
+    try {
+      const k = Math.min(1, 4096 / Math.max(bmp.width, bmp.height)); // a sane size for pasting
+      const cv = document.createElement('canvas');
+      cv.width = Math.max(1, Math.round(bmp.width * k)); cv.height = Math.max(1, Math.round(bmp.height * k));
+      cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
+      return await new Promise((res, rej) => cv.toBlob((b) => (b ? res(b) : rej(new Error('encode failed'))), 'image/png'));
+    } finally { bmp.close(); }
+  })();
+  png.catch(() => {}); // a failure is reported once, below
+  navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]).then(() => toast('Picture copied'), () => toast('Couldn’t copy the picture', true));
+}
 function trackMenu(e, t, list) {
   const item = menuItem;
   const liked = S.liked.has(t.id);
@@ -4468,12 +4658,19 @@ function appearanceTab(body) {
   see.oninput = () => { S.set.see = Math.round(num(see.value, 0, 90, 0)); seeLabel.textContent = S.set.see + '%'; applyAppearance(); saveSettings(); };
   const fpsSel = h('select', { class: 'field' }, ...[24, 30, 60].map((v) => h('option', { value: String(v), text: v + ' fps', selected: Number(S.set.vizFps) === v })));
   fpsSel.onchange = () => { S.set.vizFps = Number(fpsSel.value); saveSettings(); };
-  // album art style: Legacy = a vinyl record (grooves, centre hole), New = just the cover; both round
-  const artSeg = h('div', { class: 'seg' }, ...[['disc', 'Legacy'], ['cover', 'New']].map(([v, label]) => h('button', {
-    text: label, class: (S.set.art === 'cover') === (v === 'cover') ? 'on' : '',
+  // album art style: Legacy = a vinyl record (grooves, centre hole), New = just the cover (both
+  // round), Square = the original square picture. A square one never spins, so the Spinning cover
+  // switch is hidden while it's picked.
+  const artNow = () => (S.set.art === 'cover' || S.set.art === 'square' ? S.set.art : 'disc');
+  const spinRow = toggleRow('Spinning cover', 'Album art spins like a record while playing.', 'spin');
+  spinRow.hidden = artNow() === 'square';
+  const artSeg = h('div', { class: 'seg' }, ...[['disc', 'Legacy'], ['cover', 'New'], ['square', 'Square']].map(([v, label]) => h('button', {
+    text: label, class: artNow() === v ? 'on' : '',
     onclick: (ev) => {
       S.set.art = v; saveSettings(); applyAppearance();
       $$('button', artSeg).forEach((b) => b.classList.toggle('on', b === ev.currentTarget));
+      spinRow.hidden = v === 'square';
+      wakeViz(); // redraw the visualizer ring in the new shape
     },
   })));
   const cmLiveRow = toggleRow('Pop up while playing', 'Show comments above the progress bar as the song reaches them. Off: they only appear when you hover their avatars.', 'cmLive', () => { if (!S.set.cmLive) hideCmPop(); });
@@ -4491,9 +4688,9 @@ function appearanceTab(body) {
     toggleRow('Glass panels', 'Frosted, translucent panels over the ambient background.', 'glass'),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Transparency' }), h('span', { text: 'Makes the theme’s panels see-through so the ambient colour shows behind them. 0% is the theme as designed. Themes with a background picture use their own Panels slider.' })), h('div', { class: 'cpair' }, see, seeLabel)),
     toggleRow('Adaptive colours', 'Tint the background with the current cover art.', 'adaptive'),
-    h('div', { class: 'row seg-row' }, h('div', { class: 'lbl' }, h('b', { text: 'Album art' }), h('span', { text: 'Legacy shows the cover as a vinyl record, with grooves and a hole in the middle. New shows just the cover art.' })), artSeg),
-    toggleRow('Spinning cover', 'Album art spins like a record while playing.', 'spin'),
-    toggleRow('Audio visualizer', 'Spectrum ring around the disc, bar meter and bass glow.', 'viz', wakeViz),
+    h('div', { class: 'row seg-row' }, h('div', { class: 'lbl' }, h('b', { text: 'Album art' }), h('span', { text: 'Legacy shows the cover as a vinyl record, with grooves and a hole in the middle. New shows just the cover art. Square shows the original square picture, which doesn’t spin. Right-click a cover to save or copy it.' })), artSeg),
+    spinRow,
+    toggleRow('Audio visualizer', 'Spectrum ring around the cover, bar meter and bass glow.', 'viz', wakeViz),
     toggleRow('Background motion', 'Slowly drifting ambient colour blobs.', 'motion'),
     toggleRow('Blinking stars', 'Rating stars flash like a wanted level when you hover or rate. Off: they just light up.', 'starBlink'),
     toggleRow('Timed comments', 'Show SoundCloud comments as small avatars under the progress bar. Hover one to read it.', 'comments', () => { loadComments(S.current); cmLiveRow.hidden = !S.set.comments; }),
@@ -5384,22 +5581,100 @@ function discordTab(body) {
   const step = (n, ...kids) => h('li', null, ...kids);
   body.append(
     h('h3', { text: 'Discord status' }),
-    h('p', { class: 'help', text: 'Show what you’re listening to on your Discord profile: “Listening to Cloudwave” with the song, artist, cover and a Listen on SoundCloud button. Cloudwave talks only to the Discord app on this PC. The status clears while music is paused.' }),
+    h('p', { class: 'help', text: 'Show what you’re listening to on your Discord profile: “Listening to” and the name you pick in the setup below, with the song, artist, cover and a Listen on SoundCloud button. Cloudwave talks only to the Discord app on this PC. The status clears while music is paused.' }),
     toggleRow('Show what I’m listening to', 'Your Discord friends will see the song you’re playing.', 'discord', () => { discordStatus = S.set.discord ? 'pending' : 'off'; discordUpdate(); paint(); }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Application ID' }), h('span', { text: 'From your Discord application (one-time setup below).' })), idIn),
     status,
     h('h4', { text: 'One-time setup (about a minute)' }),
     h('ol', { class: 'dc-steps' },
       step(1, 'Open the ', h('a', { href: '#', text: 'Discord Developer Portal', onclick: (e) => { e.preventDefault(); sendIpc('open:https://discord.com/developers/applications'); } }), ' and sign in with your Discord account.'),
-      step(2, 'Click ', h('b', { text: 'New Application' }), ' and name it ', h('b', { text: 'Cloudwave' }), ' — this name is what your friends see after “Listening to”.'),
+      step(2, 'Click ', h('b', { text: 'New Application' }), ' and name it whatever you want — the name is what your friends see after “Listening to”.'),
       step(3, 'On the General Information page, copy the ', h('b', { text: 'Application ID' }), ' and paste it above. Nothing else to set up — covers come from SoundCloud.')),
   );
   paint();
   discordTab.paint = paint;
 }
+// ---- Keyboard shortcuts: the settings page (lookup and names are with KEY_ACTIONS) ----------
 function keysTab(body) {
-  const keys = [['Space', 'Play / pause'], ['← / →', 'Seek 5 s (Shift: 30 s)'], ['↑ / ↓', 'Volume'], ['Ctrl + → / ←', 'Next / previous track'], ['1 – 5', 'Rate the current song'], ['0', 'Clear rating'], ['L', 'Like / unlike'], ['R', 'Repost / remove repost'], ['C', 'Comment at this moment'], ['S', 'Shuffle'], ['Ctrl + R', 'Repeat mode'], ['M', 'Mute'], ['F', 'Immersive mode'], ['Q', 'Toggle now-playing panel'], ['Ctrl + K', 'Search'], ['Ctrl + ,', 'Settings'], ['Alt + ← / →', 'Back / forward'], ['Esc', 'Close dialogs']];
-  body.append(h('h3', { text: 'Keyboard shortcuts' }), h('p', { class: 'help', text: 'Media keys on your keyboard work too.' }), h('div', { class: 'kbd-list' }, ...keys.flatMap(([k, d]) => [h('kbd', { text: k }), h('span', { text: d })])));
+  const list = h('div', { class: 'keys-list' });
+  const note = h('p', { class: 'help keys-note', role: 'status' });
+  const resetAll = h('button', { class: 'btn small', onclick: () => { stop(); S.set.keys = {}; keysChanged(); say('All shortcuts are back to how they came.'); paint(); } }, 'Reset all');
+  let cap = null; // the action waiting for its new key
+  const say = (t) => { note.textContent = t; };
+  // while waiting: any key press is taken here, before the rest of Cloudwave sees it
+  const onCapKey = (e) => {
+    if (!list.isConnected) { stop(); return; } // the settings were closed meanwhile
+    e.preventDefault(); e.stopImmediatePropagation();
+    if (e.repeat) return;
+    if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.shiftKey) { stop(); say(''); paint(); return; }
+    if (e.metaKey) { say('Shortcuts with the Windows key belong to Windows. Try another key.'); return; }
+    const k = chordOf(e);
+    if (!k) return; // a modifier on its own: wait for the key that goes with it
+    if (keyBlocked(k)) { say(`${chordLabel(k)} can’t be a shortcut. Try another key, or press Esc to cancel.`); return; }
+    const id = cap, moved = [];
+    for (const a of KEY_ACTIONS) {
+      if (a.id === id || !keysOf(a.id).includes(k)) continue;
+      setKeys(a.id, keysOf(a.id).filter((x) => x !== k));
+      moved.push(`“${a.label}”`);
+    }
+    setKeys(id, [k]);
+    stop();
+    keysChanged();
+    say(`${KEY_BY_ID.get(id).label}: ${chordLabel(k)}` + (moved.length ? `. It was taken from ${moved.join(' and ')}.` : '.'));
+    paint();
+  };
+  // a click anywhere else cancels; a click on another shortcut starts waiting for that one instead
+  // (its own handler repaints, so the row it was clicked in isn't replaced under the click)
+  const onCapClick = (e) => {
+    const chip = e.target.closest('.key-chip');
+    if (chip && chip.classList.contains('capturing')) return;
+    stop();
+    if (!chip || chip.classList.contains('fixed')) { say(''); paint(); }
+  };
+  function start(id) {
+    stop();
+    cap = id; keyCapturing = true;
+    window.addEventListener('keydown', onCapKey, true);
+    window.addEventListener('click', onCapClick, true);
+    say(`Press the new key for “${KEY_BY_ID.get(id).label}”, with Ctrl, Alt or Shift if you like. Esc cancels.`);
+    paint();
+    const chip = list.querySelector('.key-chip.capturing');
+    if (chip) chip.focus();
+  }
+  function stop() {
+    if (!keyCapturing && !cap) return;
+    cap = null; keyCapturing = false;
+    window.removeEventListener('keydown', onCapKey, true);
+    window.removeEventListener('click', onCapClick, true);
+  }
+  function row(a) {
+    const keys = keysOf(a.id), waiting = cap === a.id, changed = keyChanged(a.id);
+    const chip = h('button', { class: 'key-chip' + (waiting ? ' capturing' : '') + (keys.length ? '' : ' none'), title: waiting ? 'Press a key (Esc cancels)' : 'Change this shortcut', onclick: () => (waiting ? null : start(a.id)) },
+      ...(waiting ? [h('span', { text: 'Press a key…' })] : keys.length ? keys.map((k) => h('kbd', { text: chordLabel(k) })) : [h('span', { text: 'Not set' })]));
+    const reset = h('button', { class: 'btn small key-reset', title: 'Back to ' + KEY_BY_ID.get(a.id).keys.map((k) => chordLabel(k)).join(' or '), onclick: () => {
+      stop();
+      // the original key comes back to this action, so it's taken from any other that had it
+      const moved = new Set();
+      for (const k of a.keys) for (const b of KEY_ACTIONS) if (b.id !== a.id && keysOf(b.id).includes(k)) { setKeys(b.id, keysOf(b.id).filter((x) => x !== k)); moved.add(`“${b.label}”`); }
+      setKeys(a.id, a.keys.slice());
+      keysChanged();
+      say(`${a.label}: back to ${a.keys.map((k) => chordLabel(k)).join(' or ')}` + (moved.size ? `. It was taken from ${[...moved].join(' and ')}.` : '.'));
+      paint();
+    } }, 'Reset');
+    reset.hidden = !changed;
+    return h('div', { class: 'key-row' + (changed ? ' changed' : '') }, h('span', { class: 'key-lbl', text: a.label }), chip, reset);
+  }
+  function paint() {
+    list.replaceChildren(...KEY_ACTIONS.map(row),
+      h('div', { class: 'key-row fixed' }, h('span', { class: 'key-lbl', text: 'Close dialogs, menus and immersive mode' }), h('span', { class: 'key-chip fixed', title: 'This one can’t be changed' }, h('kbd', { text: 'Esc' })), h('span')));
+    // Reset all only when more than one shortcut was changed (one has its own Reset)
+    resetAll.hidden = KEY_ACTIONS.filter((a) => keyChanged(a.id)).length < 2;
+  }
+  body.append(
+    h('div', { class: 'keys-head' }, h('h3', { text: 'Keyboard shortcuts' }), resetAll),
+    h('p', { class: 'help', text: 'Click a shortcut, then press the new key. A key that another shortcut uses moves to this one. Media keys on your keyboard work too.' }),
+    note, list);
+  paint();
 }
 function aboutTab(body) {
   const li = (t) => h('li', { text: t, style: 'margin:6px 0;color:var(--fg-dim)' });
@@ -5657,6 +5932,10 @@ async function startApp(me) {
     // before updateNowPlaying: it saves the last song, and nothing is loaded yet to read a position from
     P.resume = { t: last.t, pos: Number(last.pos) || 0 };
     updateNowPlaying();
+    renderQueuePanel();
+    // the restored song is the whole queue, so fetch what autoplay plays after it now: "Up next"
+    // shows it straight away, like it does once a song starts
+    autoplayPrefetch();
   }
   S.history = []; S.hpos = -1;
   go({ v: 'home' });
@@ -5751,6 +6030,7 @@ function wire() {
   $('#btn-mini').onclick = () => { trayState(); sendIpc('mini'); };
   $('#imm-close').onclick = toggleImmersive;
   $('#disc').onclick = toggleImmersive;
+  for (const el of [$('#disc'), $('#mini-disc'), $('#immersive .imm-disc')]) el.addEventListener('contextmenu', coverMenu);
   const goArtist = () => { const t = S.current; if (t && t.user) go({ v: 'user', id: t.user.id }); };
   $('#pl-artist').onclick = goArtist;
   $('#np-artist').onclick = goArtist;
@@ -5800,38 +6080,59 @@ function onKey(e) {
     if (typing) e.target.blur();
     return;
   }
-  if (e.ctrlKey && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#search').focus(); $('#search').select(); return; }
-  if (e.ctrlKey && e.key === ',') { e.preventDefault(); openSettings(); return; }
-  if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); $('#nav-back').click(); return; }
-  if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); $('#nav-fwd').click(); return; }
-  if (typing || !S.me || document.body.classList.contains('gated')) return;
-  // a dialog is asking something: player shortcuts wait until it's answered
-  if (document.querySelector('.pop-back, #wrapped')) return;
-  if (e.ctrlKey && e.key === 'ArrowRight') { e.preventDefault(); next(false); return; }
-  if (e.ctrlKey && e.key === 'ArrowLeft') { e.preventDefault(); prev(); return; }
-  if (e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'r') { e.preventDefault(); if (!e.repeat) cycleRepeat(); return; }
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
-  const k = e.key;
-  if (k === ' ') { e.preventDefault(); togglePlay(); }
-  else if (k === 'ArrowRight') { e.preventDefault(); seekTo(audio.currentTime + (e.shiftKey ? 30 : 5)); }
-  else if (k === 'ArrowLeft') { e.preventDefault(); seekTo(audio.currentTime - (e.shiftKey ? 30 : 5)); }
-  else if (k === 'ArrowUp') { e.preventDefault(); setVolume(S.set.volume + 0.05); }
-  else if (k === 'ArrowDown') { e.preventDefault(); setVolume(S.set.volume - 0.05); }
-  else if (/^[0-5]$/.test(k) && S.current) rate(S.current, Number(k));
-  else if (k.toLowerCase() === 'l') toggleLike(S.current);
-  else if (k.toLowerCase() === 's') setShuffle(!S.set.shuffle);
-  else if (k.toLowerCase() === 'r') { if (!e.repeat && S.current) toggleRepost(S.current); }
-  else if (k.toLowerCase() === 'c') { e.preventDefault(); openComposer(); }
-  else if (k.toLowerCase() === 'm') $('#btn-mute').click();
-  else if (k.toLowerCase() === 'f') toggleImmersive();
-  else if (k.toLowerCase() === 'q') $('#btn-np').click();
+  if (e.metaKey || keyCapturing) return; // Windows-key shortcuts belong to Windows
+  const k = chordOf(e);
+  if (!k) return;
+  const map = keyMap();
+  // an exact match first; otherwise Shift is ignored (Shift+L still likes, Shift+↑ still turns
+  // the volume up), as long as Shift+that key isn't a shortcut of its own
+  const a = map.get(k) || (e.shiftKey ? map.get(k.replace('Shift+', '')) : null);
+  if (!a) return;
+  if (a.any) {
+    if (typing && !e.ctrlKey && !e.altKey) return; // a plain key is text while typing
+  } else {
+    if (typing || !S.me || document.body.classList.contains('gated')) return;
+    // a dialog is asking something: player shortcuts wait until it's answered
+    if (document.querySelector('.pop-back, #wrapped')) return;
+  }
+  e.preventDefault();
+  if (a.once && e.repeat) return;
+  runKey(a.id);
+}
+function runKey(id) {
+  const rated = /^rate([0-5])$/.exec(id);
+  if (rated) { if (S.current) rate(S.current, Number(rated[1])); return; }
+  switch (id) {
+    case 'play': togglePlay(); break;
+    case 'seekFwd': seekTo(audio.currentTime + 5); break;
+    case 'seekBack': seekTo(audio.currentTime - 5); break;
+    case 'seekFwdBig': seekTo(audio.currentTime + 30); break;
+    case 'seekBackBig': seekTo(audio.currentTime - 30); break;
+    case 'volUp': setVolume(S.set.volume + 0.05); break;
+    case 'volDown': setVolume(S.set.volume - 0.05); break;
+    case 'next': next(false); break;
+    case 'prev': prev(); break;
+    case 'like': toggleLike(S.current); break;
+    case 'repost': if (S.current) toggleRepost(S.current); break;
+    case 'comment': openComposer(); break;
+    case 'shuffle': setShuffle(!S.set.shuffle); break;
+    case 'repeat': cycleRepeat(); break;
+    case 'mute': $('#btn-mute').click(); break;
+    case 'immersive': toggleImmersive(); break;
+    case 'np': $('#btn-np').click(); break;
+    case 'search': $('#search').focus(); $('#search').select(); break;
+    case 'settings': openSettings(); break;
+    case 'back': $('#nav-back').click(); break;
+    case 'fwd': $('#nav-fwd').click(); break;
+  }
 }
 
 async function boot() {
   await applyAppearance();
   wire();
   paintVolume();
-  paintRepeat();
+  paintKeyHints(); // tooltips with your shortcuts (also paints repeat)
+  loadKeyLayout();
   $('#btn-shuffle').classList.toggle('on', !!S.set.shuffle);
   $('#btn-np').classList.toggle('on', npShown());
   renderNpInfo();
