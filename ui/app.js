@@ -5540,6 +5540,8 @@ function spotifyText(text) {
 
 function spotifyTitle(title) {
   return String(title || '')
+    .replace(/\s*[([]\s*official (?:audio|(?:music )?video)\s*[)\]]\s*$/i, '')
+    .replace(/\s*[([]\s*prod\.\s*[^)\]]+[)\]]/gi, '')
     .replace(/\s*[([]\s*(?:feat\.?|ft\.?|featuring|prod\.?|produced by)\s+[^)\]]*[)\]]/gi, '')
     .replace(/\s+(?:[-–—]\s*)?(?:feat\.?|ft\.?|featuring|prod\.?|produced by)\s+.*$/i, '')
     .trim();
@@ -5558,12 +5560,32 @@ function spotifyArtistEvidence(t, artist) {
   const username = spotifyCompact(user?.username);
   const handle = spotifyCompact(user?.permalink);
   const displayName = spotifyCompact(user?.full_name);
-  const credit = spotifyCompact(t.publisher_metadata?.artist);
+  const credit = t.publisher_metadata?.artist || '';
+  const credited = spotifyCompact(credit) === artist ||
+    spotifyCompact(String(credit).split(/[,;]|\s+(?:feat\.?|ft\.?|featuring|&|x)\s+/i)[0]) === artist;
   const verified = user?.verified === true;
   if (verified && [username, handle, displayName].includes(artist)) return 3;
-  if (verified && credit === artist) return 2; // Label or distributor with a matching credit.
-  if (username === artist && (!handle || handle === artist) && (!credit || credit === artist)) return 1;
+  if (verified && credited) return 2;
+  if (credit && !credited) return 0;
+  if (username === artist && (!handle || handle === artist || credited)) return 1;
+  if (credited || (username === artist && /^[0-9]+$/.test(handle.slice(artist.length)) && handle.startsWith(artist))) return 0.75;
+  if (username === artist || handle === artist) return 0.5;
   return 0;
+}
+
+function spotifyDurationDiff(track, t) {
+  const duration = Number(t.full_duration || t.duration);
+  return track.duration > 0 && duration > 0 ? Math.abs(track.duration - duration) : null;
+}
+
+function spotifyLikely(track, t) {
+  const artist = spotifyCompact(track.artist), title = spotifyCompact(spotifyTitle(track.title));
+  const candidate = spotifyCompact(spotifyTitle(t.title));
+  const diff = spotifyDurationDiff(track, t);
+  if (!artist || !title || diff === null || diff > 3000) return false;
+  const evidence = spotifyArtistEvidence(t, artist);
+  if (candidate === title) return evidence > 0;
+  return candidate === artist + title && (evidence > 0 || !t.publisher_metadata?.artist);
 }
 
 function spotifyMatch(track, candidates) {
@@ -5573,11 +5595,11 @@ function spotifyMatch(track, candidates) {
   for (const t of candidates) {
     if (!spotifyPlayable(t)) continue;
     const evidence = spotifyArtistEvidence(t, artist);
-    if (!evidence) continue;
+    if (evidence < 0.75) continue;
     const candidateTitle = spotifyCompact(spotifyTitle(t.title));
     if (candidateTitle !== title && candidateTitle !== artist + title) continue;
-    const duration = Number(t.full_duration || t.duration) || 0;
-    const diff = track.duration && duration ? Math.abs(track.duration - duration) : null;
+    const diff = spotifyDurationDiff(track, t);
+    if (evidence < 1 && (diff === null || diff > 3000)) continue;
     if (diff !== null && diff > Math.max(10000, track.duration * 0.1)) continue;
     let score = evidence * 100;
     if (spotifyCompact(t.title) === spotifyCompact(track.title)) score += 12;
@@ -5587,12 +5609,39 @@ function spotifyMatch(track, candidates) {
   return best;
 }
 
+// Rank every playable result for the optional fallback, without loosening Smart Scan.
+function spotifyFallbackScore(track, t) {
+  const title = spotifyCompact(spotifyTitle(track.title));
+  const artist = spotifyCompact(track.artist);
+  const candidate = spotifyCompact(spotifyTitle(t.title));
+  const words = spotifyText(spotifyTitle(track.title)).split(' ').filter(Boolean);
+  const tokens = new Set(spotifyText(t.title).split(' '));
+  const overlap = words.filter(w => tokens.has(w)).length / Math.max(1, words.length);
+  const prefixed = artist && candidate.startsWith(artist + title);
+  const exact = candidate === title || candidate === artist + title;
+  const evidence = artist ? spotifyArtistEvidence(t, artist) : 0;
+  const diff = spotifyDurationDiff(track, t);
+  const timing = diff === null ? 0 : Math.max(-35, 24 - diff / 500);
+  const identity = Math.min(1, evidence) * 28 + evidence * 5;
+  return (exact ? 80 : candidate.includes(title) ? 58 : 45 * overlap) +
+    (prefixed ? 22 : 0) + identity + timing;
+}
+
+function spotifyApplyFallbacks(rows, resolved, mode) {
+  for (const row of rows) {
+    if (row.manual) continue;
+    const use = mode === 'closest' || (mode === 'likely' && row.likely);
+    resolved[row.index] = use ? row.id : null;
+    row.choice.value = use ? String(row.id) : '';
+  }
+}
+
 async function spotifySearch(track, signal) {
-  if (!track.title || !track.artist) return { match: null, suggestions: [] };
+  if (!track.title) return { match: null, suggestions: [] };
   const cleanTitle = spotifyTitle(track.title);
   const artist = spotifyCompact(track.artist);
-  const queries = new Set([track.artist + ' ' + track.title, track.artist + ' ' + cleanTitle,
-    cleanTitle + ' ' + track.artist, cleanTitle]);
+  const queries = new Set(artist ? [track.artist + ' ' + track.title, track.artist + ' ' + cleanTitle,
+    cleanTitle + ' ' + track.artist, cleanTitle] : [track.title, cleanTitle]);
   const candidates = new Map();
   let match = null;
   for (const query of queries) {
@@ -5603,11 +5652,10 @@ async function spotifySearch(track, signal) {
     if (match && spotifyArtistEvidence(match, artist) === 3) break;
   }
   if (match) return { match, suggestions: [] };
-  const title = spotifyCompact(cleanTitle);
-  const suggestions = [...candidates.values()].filter(t => {
-    const candidate = spotifyCompact(spotifyTitle(t.title));
-    return candidate === title || (title.length >= 5 && candidate.includes(title));
-  }).sort((a, b) => spotifyArtistEvidence(b, artist) - spotifyArtistEvidence(a, artist)).slice(0, 4);
+  const suggestions = [...candidates.values()]
+    .map(t => ({ t, score: spotifyFallbackScore(track, t), likely: spotifyLikely(track, t) }))
+    .sort((a, b) => Number(b.likely) - Number(a.likely) || b.score - a.score)
+    .slice(0, 4).map(result => result.t);
   return { match: null, suggestions };
 }
 
@@ -5628,6 +5676,12 @@ function spotifyImportDialog() {
   const picker = h('select', { class: 'field wide', 'aria-label': 'Spotify playlist', hidden: true });
   const status = h('p', { class: 'help', role: 'status' });
   const missing = h('details', { hidden: true });
+  const mode = h('select', { class: 'field wide', 'aria-label': 'Unmatched tracks' },
+    h('option', { value: 'strict', text: 'Skip uncertain matches' }),
+    h('option', { value: 'likely', text: 'Include likely matches' }),
+    h('option', { value: 'closest', text: 'Use closest matches (minimize skips)' }));
+  const warning = h('p', { class: 'help', hidden: true, text: 'Uses the best playable result even when the artist or version may be wrong. Review before creating.' });
+  mode.onchange = () => { warning.hidden = mode.value !== 'closest'; };
   const find = h('button', { class: 'btn', text: 'Smart Scan', disabled: true });
   const create = h('button', { class: 'btn primary', text: 'Create private playlist', disabled: true });
   const cancel = h('button', { class: 'btn', text: 'Close', onclick: () => close() });
@@ -5639,7 +5693,7 @@ function spotifyImportDialog() {
       h('p', { class: 'help', text: 'Download your Account data from Spotify, unzip it, then choose a Playlist JSON file.' }),
       h('button', { class: 'link', onclick: () => sendIpc('open:https://www.spotify.com/account/privacy/') }, 'Open Spotify privacy settings'),
       file),
-    picker, status, missing,
+    picker, mode, warning, status, missing,
   ], [cancel, find, create], 'spotify-import', () => {
     if (saving) return false;
     search?.abort();
@@ -5647,6 +5701,7 @@ function spotifyImportDialog() {
   });
   const reset = () => {
     preview = null;
+    mode.onchange = () => { warning.hidden = mode.value !== 'closest'; };
     create.disabled = true;
     missing.hidden = true;
     status.textContent = '';
@@ -5730,25 +5785,42 @@ function spotifyImportDialog() {
       }
       if (signal.aborted || S.me !== account) return;
       const title = Array.from(playlist.name.replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim() || 'Spotify playlist').slice(0, 100).join('');
+      const unavailable = missed.filter(row => !row.suggestions.length).length;
       const refreshPreview = () => {
         const ids = resolved.filter(id => id !== null);
         const skipped = playlist.items.length - ids.length;
-        status.textContent = ids.length + ' ready to import · ' + skipped + ' skipped';
+        status.textContent = ids.length + ' ready to import · ' + (skipped - unavailable) + ' skipped' +
+          (unavailable ? ' · ' + unavailable + ' without playable results' : '');
         if (ids.length > 500) status.textContent += '. SoundCloud allows up to 500 tracks in one playlist.';
         preview = { title, tracks: ids };
         create.disabled = !ids.length || ids.length > 500;
       };
       if (missed.length) {
-        missing.replaceChildren(h('summary', { text: 'Review unmatched tracks' }),
-          h('ul', null, ...missed.slice(0, 100).map(({ index, label, suggestions }) => {
-            if (!suggestions.length) return h('li', { text: label });
+        const rows = [];
+        missing.replaceChildren(h('summary', { text: 'Review uncertain tracks (' + missed.length + ')' }),
+          h('ul', null, ...missed.map(({ index, label, suggestions }) => {
+            if (!suggestions.length) return h('li', { text: label + ' · No playable result' });
             const choice = h('select', { class: 'field wide', 'aria-label': 'SoundCloud match for ' + label },
               h('option', { value: '', text: 'Skip this track' }),
               ...suggestions.map(t => h('option', { value: t.id, text: t.title + ' · Uploaded by ' + (t.user?.username || 'unknown') + (t.user?.verified ? ' ✓' : '') })));
-            choice.onchange = () => { resolved[index] = Number(choice.value) || null; refreshPreview(); };
+            const track = playlist.items[index];
+            const likely = spotifyLikely(track, suggestions[0]) && !suggestions.slice(1).some(t => spotifyLikely(track, t));
+            const row = { index, choice, likely, id: Number(suggestions[0].id) };
+            rows.push(row);
+            choice.onchange = () => {
+              row.manual = true;
+              resolved[index] = Number(choice.value) || null;
+              refreshPreview();
+            };
             return h('li', null, h('span', { text: label }), choice);
           })));
-        if (missed.length > 100) missing.append(h('p', { text: 'Showing the first 100 unmatched tracks.' }));
+        mode.onchange = () => {
+          warning.hidden = mode.value !== 'closest';
+          spotifyApplyFallbacks(rows, resolved, mode.value);
+          refreshPreview();
+        };
+        mode.onchange();
+        missing.open = true;
         missing.hidden = false;
       }
       refreshPreview();
@@ -5766,6 +5838,7 @@ function spotifyImportDialog() {
   create.onclick = async () => {
     if (!preview || create.disabled || S.me !== account) return;
     saving = true;
+    mode.disabled = missing.inert = true;
     link.disabled = loadLink.disabled = file.disabled = picker.disabled = find.disabled = create.disabled = cancel.disabled = true;
     try {
       const result = await post('/pl/copy', preview);
@@ -5778,6 +5851,7 @@ function spotifyImportDialog() {
     } catch (e) {
       saving = false;
       link.disabled = loadLink.disabled = file.disabled = picker.disabled = find.disabled = create.disabled = cancel.disabled = false;
+      mode.disabled = missing.inert = false;
       status.textContent = 'Couldn’t create the playlist. ' + e.message;
     }
   };

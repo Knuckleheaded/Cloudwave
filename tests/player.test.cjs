@@ -313,6 +313,60 @@ test('Spotify search retries with a cleaner title and preserves version checks',
   assert.equal(c.spotifyMatch(track, [{id:3,title:'Str8 Like Dat',duration:220000,user:{username:'Lil Shine'}}]), null);
 });
 
+test('Closest mode recovers loose results and respects manual overrides across mode changes', async () => {
+  const c = setup();
+  c.playable = () => true;
+  c.enc = encodeURIComponent;
+  vm.runInContext(section('function spotifyText(', 'function spotifyPlaylistId('), c);
+  const song = {title:'rock song',artist:'Llondon actress',duration:170000};
+  const candidate = {id:5,title:'rock s0ng',duration:170200,user:{username:song.artist}};
+  c.api = async () => ({collection:[
+    {id:1,title:'rock',duration:220000,user:{username:'Other'}},
+    {...candidate,id:2,title:song.title,policy:'SNIP'},candidate
+  ]});
+  const signal = new AbortController().signal;
+  const {match, suggestions} = await c.spotifySearch(song,signal);
+  assert.equal(match,null);
+  assert.deepEqual(Array.from(suggestions,t=>t.id),[5,1]);
+  const resolved = [10,null,null,44,null,null];
+  const rows = [
+    {index:1,id:5,choice:{}}, {index:2,id:6,choice:{},likely:true},
+    {index:3,id:7,choice:{},manual:true}, {index:4,id:8,choice:{},manual:true}
+  ];
+  c.spotifyApplyFallbacks(rows,resolved,'closest');
+  assert.deepEqual(resolved,[10,5,6,44,null,null]);
+  assert.equal(rows[0].choice.value,'5');
+  c.spotifyApplyFallbacks(rows,resolved,'likely');
+  assert.deepEqual(resolved,[10,null,6,44,null,null]);
+  c.spotifyApplyFallbacks(rows,resolved,'strict');
+  assert.deepEqual(resolved,[10,null,null,44,null,null]);
+  c.api = async () => ({collection:[{...candidate,policy:'BLOCK'}]});
+  assert.equal((await c.spotifySearch(song,signal)).suggestions.length,0);
+});
+
+test('Smart Scan uses credits and timing without silently importing reuploads', () => {
+  const c = setup();
+  c.playable = () => true;
+  vm.runInContext(section('function spotifyText(', 'function spotifyPlaylistId('), c);
+  const song = {title:'Str8 Like Dat', artist:'Lil Shine', duration:180000};
+  const label = {id:1, title:'Str8 Like Dat (prod.Test) [Official Audio]', user:{username:'Distributor'},
+    publisher_metadata:{artist:'Lil Shine, Guest'}, duration:181000};
+  assert.equal(c.spotifyMatch(song,[label]).id,1);
+  assert.equal(c.spotifyMatch(song,[{...label,duration:186000}]),null);
+  assert.equal(c.spotifyMatch(song,[{...label,duration:undefined}]),null);
+  const second = {title:'February', artist:'Diegointhedark', duration:160000};
+  const alt = {id:2,title:'February',duration:159900,user:{username:second.artist,permalink:'other-handle'}};
+  assert.equal(c.spotifyMatch(second,[alt]),null);
+  assert.equal(c.spotifyLikely(second,alt),true);
+  assert.equal(c.spotifyLikely(second,{...alt,publisher_metadata:{artist:'Wrong'}}),false);
+  const third = {title:'rock song',artist:'Llondon actress',duration:170000};
+  const repost = {id:3,title:'Llondon actress - rock song',duration:170000,user:{username:'Fan'}};
+  assert.equal(c.spotifyMatch(third,[repost]),null);
+  assert.equal(c.spotifyLikely(third,repost),true);
+  assert.equal(c.spotifyLikely(third,{...repost,title:'rock song'}),false);
+  assert.equal(c.spotifyLikely(third,{...repost,title:repost.title+' (Remix)'}),false);
+});
+
 test('Spotify Smart Scan prefers verified artists over earlier uploader lookalikes', async () => {
   const c = setup();
   const calls = [];
