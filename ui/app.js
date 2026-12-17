@@ -97,11 +97,11 @@ async function getJSON(url, opts) {
   }
   return data;
 }
-const post = (url, body) => getJSON(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+const post = (url, body, signal) => getJSON(url, { signal, method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 // An expired sign-in is renewed in the background; this is only when that wasn't possible (signed
 // out on soundcloud.com too): the backend then has no sign-in left. Said once, not per request.
 let toldExpired = false;
-const api = (p, m = 'GET', b) => post('/api', { m, p, b }).catch((e) => {
+const api = (p, m = 'GET', b, signal) => post('/api', { m, p, b }, signal).catch((e) => {
   if (e.status === 401 && e.message === 'not_logged_in' && S.me && !toldExpired) {
     toldExpired = true;
     toast('Your SoundCloud sign-in expired. Restart Cloudwave to sign in again.', true);
@@ -137,13 +137,14 @@ function imgEl(src, cls) {
   i.onerror = () => i.removeAttribute('src');
   return i;
 }
-async function hydrate(list) {
+async function hydrate(list, signal) {
   const need = [...new Set(list.filter((t) => t && t.id && !t.title).map((t) => t.id))];
   const map = new Map();
   const chunks = [];
   for (let i = 0; i < need.length; i += 50) chunks.push(need.slice(i, i + 50));
   for (let i = 0; i < chunks.length; i += 4) {
-    const res = await Promise.all(chunks.slice(i, i + 4).map((c) => api('/tracks?ids=' + c.join(',')).catch(() => [])));
+    if (signal?.aborted) return [];
+    const res = await Promise.all(chunks.slice(i, i + 4).map((c) => api('/tracks?ids=' + c.join(','), 'GET', undefined, signal).catch(() => [])));
     for (const arr of res) (Array.isArray(arr) ? arr : (arr && arr.collection) || []).forEach((t) => map.set(t.id, t));
   }
   return list.map((t) => (t && t.title ? t : map.get(t && t.id))).filter(isTrack);
@@ -546,7 +547,15 @@ if (Array.isArray(store.get('cw.themes', null))) {
   setTimeout(() => fetch('/themeimg/prune', { method: 'POST', body: JSON.stringify(S.customThemes.filter((t) => t.img).map((t) => t.id)) }).catch(() => {}), 8000);
 }
 if (!THEMES.some((t) => t.id === S.set.theme) && !(String(S.set.theme).startsWith('custom:') && customThemeById(String(S.set.theme).slice(7)))) S.set.theme = 'midnight';
-const saveSettings = debounce(() => store.set('cw.settings', Object.assign({}, S.set, { eq: S.eq })), 300);
+let settingsTimer;
+function flushSettings() {
+  if (!settingsTimer) return;
+  clearTimeout(settingsTimer);
+  settingsTimer = null;
+  store.set('cw.settings', Object.assign({}, S.set, { eq: S.eq }));
+}
+function saveSettings() { clearTimeout(settingsTimer); settingsTimer = setTimeout(flushSettings, 300); }
+const accountKey = (name) => name + '.' + S.me.id;
 
 // =============================================================================================
 // Appearance
@@ -837,6 +846,7 @@ function rate(t, n) {
     try {
       const r = await post('/rate', { id: t.id, stars: n });
       S.ratedPl = r.playlists || S.ratedPl;
+      if (r.pending && !r.warnings?.length) syncRatings(true);
       if (r.warnings && r.warnings.length) toast(r.warnings[0], true);
     } catch (e) {
       if (prev) S.ratings[key] = prev; else delete S.ratings[key];
@@ -848,7 +858,7 @@ function rate(t, n) {
   });
 }
 async function loadRatings() {
-  try { const r = await getJSON('/ratings'); S.ratings = r.ratings || {}; S.ratedPl = r.playlists || {}; S.retiredPl = r.retired || []; } catch { /* none */ }
+  try { const r = await getJSON('/ratings'); S.ratings = r.ratings || {}; S.ratedPl = r.playlists || {}; S.retiredPl = r.retired || []; } catch (e) { toast(e.message, true); return; }
   repaintStars();
   renderRatedSidebar();
   syncRatings(true);
@@ -864,7 +874,8 @@ function syncRatings(force) {
       const r = await post('/ratings/sync', {});
       const before = JSON.stringify(S.ratings), retiredBefore = (S.retiredPl || []).length;
       S.ratings = r.ratings || {}; S.ratedPl = r.playlists || {}; S.retiredPl = r.retired || [];
-      if (JSON.stringify(S.ratings) !== before) { repaintStars(); renderRatedSidebar(); }
+      if (JSON.stringify(S.ratings) !== before) repaintStars();
+      renderRatedSidebar();
       if (S.retiredPl.length !== retiredBefore) loadPlaylists();
       const parts = [r.added && `${r.added} added`, r.removed && `${r.removed} removed`, r.changed && `${r.changed} re-rated`, r.merged && `${r.merged} duplicate playlist merged`].filter(Boolean);
       if (parts.length) toast(`Ratings synced with SoundCloud: ${parts.join(', ')}`);
@@ -877,23 +888,53 @@ function syncRatings(force) {
 // =============================================================================================
 // Likes
 // =============================================================================================
+async function allPages(next, project = x => x, current = () => true) {
+  const seen = new Set(), items = [];
+  while (next && !seen.has(next)) {
+    seen.add(next);
+    const d = await api(next);
+    if (!Array.isArray(d?.collection) || !d.collection.length) break;
+    if (!current()) return [];
+    for (const item of d.collection) {
+      const value = project(item);
+      if (value != null) items.push(value);
+    }
+    next = d.next_href && pathOf(d.next_href);
+  }
+  return items;
+}
+const likeBusy = new Set();
+let likeEdits = null;
 async function loadLiked() {
+  const edits = likeEdits = new Map(), me = S.me;
   try {
-    const d = await api('/me/track_likes/ids?limit=5000');
-    S.liked = new Set(((d && d.collection) || []).map(Number));
+    const ids = await allPages('/me/track_likes/ids?limit=5000');
+    if (me !== S.me) return;
+    S.liked = new Set(ids.map(Number));
+    for (const [id, on] of edits) on ? S.liked.add(id) : S.liked.delete(id);
   } catch { /* optional endpoint */ }
+  finally { if (edits === likeEdits) likeEdits = null; }
+  paintLikes();
+}
+function setLiked(id, on) {
+  likeEdits?.set(id, on);
+  if (S.liked.has(id) === on) return;
+  if (on) S.liked.add(id); else S.liked.delete(id);
+  if (Number.isFinite(S.me.likes_count)) S.me.likes_count = Math.max(0, S.me.likes_count + (on ? 1 : -1));
   paintLikes();
 }
 function paintLikes() {
   const on = S.current && S.liked.has(S.current.id);
+  if (S.me) for (const el of $$('.liked-total')) el.textContent = ' • ' + fmtCount(S.me.likes_count ?? S.liked.size) + ' songs';
   for (const b of [$('#pl-like'), $('#np-like')]) { b.classList.toggle('on', !!on); setIcon(b, on ? 'check' : 'plus-c'); b.title = on ? 'Remove from Liked Songs' : 'Save to Liked Songs'; }
-  $('#liked-count').textContent = S.me ? `Playlist · ${fmtCount(S.me.likes_count || S.liked.size)} songs` : 'Playlist';
+  $('#liked-count').textContent = S.me ? `Playlist · ${fmtCount(S.me.likes_count ?? S.liked.size)} songs` : 'Playlist';
 }
 async function toggleLike(t) {
   if (!t || !S.me) return;
   const on = S.liked.has(t.id);
-  if (on) S.liked.delete(t.id); else S.liked.add(t.id);
-  paintLikes();
+  if (likeBusy.has(t.id)) return;
+  likeBusy.add(t.id);
+  setLiked(t.id, !on);
   $$('.likebtn').forEach((b) => {
     b.classList.remove('like-pop'); void b.offsetWidth; b.classList.add('like-pop');
     b.addEventListener('animationend', () => b.classList.remove('like-pop'), { once: true });
@@ -902,10 +943,9 @@ async function toggleLike(t) {
     await api(`/users/${S.me.id}/track_likes/${t.id}`, on ? 'DELETE' : 'PUT');
     toast(on ? 'Removed from Liked Songs' : 'Added to Liked Songs');
   } catch (e) {
-    if (on) S.liked.add(t.id); else S.liked.delete(t.id);
-    paintLikes();
+    if (S.me) setLiked(t.id, on);
     toast('Could not update like: ' + e.message, true);
-  }
+  } finally { likeBusy.delete(t.id); }
 }
 
 // =============================================================================================
@@ -1138,8 +1178,21 @@ async function uploadPlaylistPhoto(p, blob, url, btn) {
     const r = await fetch('/pl/artwork?id=' + Number(p.id), { method: 'POST', body: blob });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || 'upload failed');
-    if (j.artwork_url) { p.artwork_url = j.artwork_url; S.plPhoto.set(Number(p.id), j.artwork_url); }
-    toast('Playlist photo updated');
+    if (j.artwork_url) {
+      p.artwork_url = j.artwork_url;
+      S.plPhoto.set(Number(p.id), j.artwork_url);
+      const summary = S.playlists.find(item => Number(item.id) === Number(p.id));
+      if (summary) { summary.artwork_url = j.artwork_url; renderSidebar(); }
+    }
+    if (j.saved_locally) {
+      URL.revokeObjectURL(url);
+      ratingCoverVersions.set(Number(p.id), Date.now());
+      renderRatedSidebar();
+      if (S.route.v === 'rated' && Number(S.ratedPl[String(S.route.n)]) === Number(p.id)) render();
+      toast('Playlist photo updated');
+      return;
+    }
+    toast(ownRatingPl(p) ? 'Photo uploaded, but Cloudwave couldn’t save a local copy' : 'Playlist photo updated');
     loadPlaylists();
     const ratedHere = S.route.v === 'rated' && Number(S.ratedPl[String(S.route.n)]) === Number(p.id);
     if (ownRatingPl(p)) renderRatedSidebar();
@@ -1150,13 +1203,14 @@ async function uploadPlaylistPhoto(p, blob, url, btn) {
     }
     img.src = url; // shows at once; switch to SoundCloud's copy when it has loaded
     const real = j.artwork_url ? artUrl(j.artwork_url, 't500x500') : '';
-    if (!real) return;
+    if (!real) { URL.revokeObjectURL(url); return; }
     const pre = new Image();
     pre.onload = () => {
       if (img.src === url) img.src = real;
       URL.revokeObjectURL(url);
       dominant(real).then((c) => { const hero = live.closest('.hero'); if (c && hero) hero.style.setProperty('--hero', c.join(', ')); });
     };
+    pre.onerror = () => URL.revokeObjectURL(url);
     pre.src = real;
   } catch (e) {
     URL.revokeObjectURL(url);
@@ -1201,13 +1255,77 @@ function confirmDialog(title, text, okLabel, danger) {
 // =============================================================================================
 // Your playlists: create, add/remove songs, rename, delete; save other people's playlists
 // =============================================================================================
+const playlistPath = (id) => String(id).startsWith('soundcloud:system-playlists:')
+  ? '/system-playlists/' + enc(id)
+  : '/playlists/' + Number(id) + '?representation=full';
+
+const canCopyPlaylist = (p) => Boolean(p && !p.is_album && plKey(p));
+
+function playlistCopyTracks(source) {
+  if (source.is_album) throw new Error('Choose a playlist to copy.');
+  const count = source.track_count;
+  const ids = source.tracks?.map(t => Number(t?.id));
+  if (!ids || ids.some(id => !Number.isSafeInteger(id) || id <= 0) || (count != null && count > ids.length)) {
+    throw new Error('SoundCloud didn’t return all the tracks for this playlist.');
+  }
+  if (ids.length > 500) throw new Error('SoundCloud allows up to 500 tracks in a playlist.');
+  return ids;
+}
+
+let copyingPlaylist = false;
+async function copyPlaylist(p) {
+  if (!canCopyPlaylist(p) || !S.me || copyingPlaylist) return;
+  const key = plKey(p);
+  copyingPlaylist = true;
+  try {
+    const title = p.title || p.short_title || 'Playlist';
+    if (!(await confirmDialog('Copy playlist?', 'Create a private copy of “' + title + '” in your library?', 'Copy playlist'))) return;
+    const label = h('span', { text: 'Reading playlist…', role: 'status' });
+    const percent = h('span', { text: '0%' });
+    const ring = h('div', { class: 'copy-progress-ring', role: 'progressbar', 'aria-label': 'Copy playlist', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': '0' }, percent);
+    let finished = false, created;
+    const open = h('button', { class: 'btn primary', hidden: true, text: 'Open playlist', onclick: () => { close(); go({ v: 'playlist', id: created.id }); } });
+    const done = h('button', { class: 'btn', hidden: true, text: 'Close', onclick: () => close() });
+    const close = openDialog('Copy playlist', h('div', { class: 'copy-progress' }, ring, label), [done, open], null, () => finished);
+    const progress = (value, message) => {
+      ring.style.setProperty('--copy-progress', value + '%');
+      ring.setAttribute('aria-valuenow', value);
+      percent.textContent = value + '%';
+      label.textContent = message;
+    };
+    try {
+      progress(15, 'Reading playlist…');
+      const source = await api(playlistPath(key));
+      const tracks = playlistCopyTracks(source);
+      progress(55, 'Creating private playlist…');
+      const base = (source.title || source.short_title || title).replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim() || 'Playlist';
+      created = await post('/pl/copy', { title: Array.from(base).slice(0, 93).join('') + ' (copy)', tracks });
+      progress(100, 'Private copy created');
+      open.hidden = false;
+      loadPlaylists();
+    } catch (e) {
+      label.textContent = 'Couldn’t copy playlist: ' + e.message;
+    } finally {
+      finished = true;
+      done.hidden = false;
+      (created ? open : done).focus();
+    }
+  } finally { copyingPlaylist = false; }
+}
+
+const copyPlaylistButton = (p) => canCopyPlaylist(p) ? h('button', { class: 'pill', onclick: () => copyPlaylist(p) }, ic('copy'), 'Copy playlist') : null;
 const plOwner = (p) => (p && ((p.user && p.user.id) || p.user_id)) || 0;
 // the ★ playlists (and merged duplicates of them) are managed by ratings, never edited directly
 const ratingPlIds = () => new Set(Object.values(S.ratedPl).concat(S.retiredPl || []).map(Number));
 const isRatingPl = (p) => ratingPlIds().has(Number(p && p.id));
 const isMine = (p) => !!(p && S.me && plOwner(p) === S.me.id && p.kind !== 'system-playlist' && !isRatingPl(p));
 const ownPlaylists = () => S.playlists.filter(isMine);
-const plArt = (p, size = 'large') => artUrl(p.artwork_url || p.calculated_artwork_url || (p.tracks && p.tracks[0] && p.tracks[0].artwork_url) || (p.user && p.user.avatar_url), size);
+function playlistCover(p, tracks = p.tracks) {
+  const avatar = artRaw(p.user?.avatar_url, 'large');
+  const cover = [p.artwork_url, p.calculated_artwork_url].find(url => url && artRaw(url, 'large') !== avatar);
+  return cover || tracks?.find(t => t?.artwork_url)?.artwork_url || '';
+}
+const plArt = (p, size = 'large') => artUrl(playlistCover(p), size);
 
 function newPlaylistDialog(tracks = [], open = !tracks.length) {
   const name = h('input', { class: 'field wide', placeholder: 'My playlist', maxlength: '100' });
@@ -1311,9 +1429,9 @@ async function deletePlaylist(p) {
   if (!ok) return;
   try {
     await post('/pl/delete', { id: Number(p.id) });
+    removePlaylistFromLibrary(p.id, true);
     toast(`Deleted “${p.title}”`);
-    await loadPlaylists();
-    go({ v: 'home' });
+    loadPlaylists();
   } catch (e) { toast('Couldn’t delete: ' + e.message, true); }
 }
 
@@ -1363,9 +1481,10 @@ class HlsLoader {
     this.total = t; this.next = 0; this.seekGen = 0; this.busy = false; this.initDone = false; this.fails = 0;
     const ms = new MediaSource();
     this.ms = ms;
-    const url = URL.createObjectURL(ms);
+    const url = this.objectUrl = URL.createObjectURL(ms);
     ms.addEventListener('sourceopen', () => {
       URL.revokeObjectURL(url);
+      if (this.objectUrl === url) this.objectUrl = null;
       if (gen !== this.gen) return;
       try {
         this.sb = ms.addSourceBuffer(mime);
@@ -1381,6 +1500,7 @@ class HlsLoader {
   }
   stop() {
     this.gen++;
+    if (this.objectUrl) { URL.revokeObjectURL(this.objectUrl); this.objectUrl = null; }
     clearInterval(this.timer);
     try { this.ac && this.ac.abort(); } catch { /* ignore */ }
     if (this.onSeeking) this.a.removeEventListener('seeking', this.onSeeking);
@@ -1903,6 +2023,7 @@ function playFrom(tracks, i, ctx) {
   const start = first ? list.indexOf(first) : 0;
   // a new queue object: nothing of the old one (its autoplay songs, an autoplay fetch still
   // under way) carries over into this one
+  cancelAutoplay();
   const q = S.queue = { name: (ctx && ctx.name) || '', route: (ctx && ctx.route) || null, tracks: list.slice(), order: list.map((_, k) => k), pos: 0 };
   if (S.set.shuffle) { q.order = shuffled(q.order.filter((k) => k !== start)); q.order.unshift(start); q.pos = 0; }
   else q.pos = start;
@@ -1946,9 +2067,10 @@ function next(auto) {
   }
   if (S.set.autoplay !== false && S.current) {
     // the queue ran out before the prefetch landed (or it failed): fetch now, then carry on
-    const at = q.pos;
+    const at = q.pos, load = P.loadId, epoch = autoEpoch;
     autoplayMore().then((ok) => {
-      if (S.queue === q && q.pos === at && q.pos + 1 < q.order.length) playPos(q.pos + 1);
+      if (S.queue !== q || q.pos !== at || load !== P.loadId || epoch !== autoEpoch || S.set.autoplay === false) return;
+      if (q.pos + 1 < q.order.length) playPos(q.pos + 1);
       else if (!ok && auto) { audio.pause(); audio.currentTime = 0; }
     });
     return;
@@ -1962,6 +2084,12 @@ function next(auto) {
 const AUTO_NAME = 'Autoplay · similar songs';
 const AUTO_BATCH = 25;
 let autoBusy = null, autoBusyQ = null; // the fetch under way, and the queue it's for
+let autoEpoch = 0, autoController = null;
+function cancelAutoplay() {
+  autoEpoch++;
+  autoController?.abort();
+  autoController = autoBusy = autoBusyQ = null;
+}
 function autoplayPrefetch() {
   const q = S.queue;
   if (S.set.autoplay !== false && S.set.repeat !== 'all' && q.order.length && q.pos >= q.order.length - 1) autoplayMore();
@@ -1972,18 +2100,21 @@ function autoplayMore() {
   if (autoBusy && autoBusyQ === q) return autoBusy;
   if (!seed || !seed.id || !S.me) return Promise.resolve(false);
   autoBusyQ = q;
+  autoController = new AbortController();
+  const { signal } = autoController;
   const p = autoBusy = (async () => {
     const have = new Set(q.tracks.map((t) => Number(t && t.id)));
     const sid = Number(seed.id);
     for (const p of [`/stations/soundcloud:track-stations:${sid}/tracks?limit=50`, `/tracks/${sid}/related?limit=50`]) {
       let list = [];
       try {
-        const d = await api(p);
+        if (signal.aborted) return false;
+        const d = await api(p, 'GET', undefined, signal);
         list = ((d && d.collection) || []).map((x) => (x && x.track ? x.track : x)).filter((x) => x && Number.isSafeInteger(Number(x.id)) && Number(x.id) > 0);
       } catch { continue; }
       list = list.filter((t, i, a) => !have.has(Number(t.id)) && a.findIndex((u) => Number(u.id) === Number(t.id)) === i);
-      list = (await hydrate(list.slice(0, AUTO_BATCH * 2))).filter((t) => t.policy !== 'BLOCK' && !drmOnly(t)).slice(0, AUTO_BATCH);
-      if (S.queue !== q) return false; // a new queue started meanwhile
+      list = (await hydrate(list.slice(0, AUTO_BATCH * 2), signal)).filter((t) => t.policy !== 'BLOCK' && !drmOnly(t)).slice(0, AUTO_BATCH);
+      if (signal.aborted || S.queue !== q || S.set.autoplay === false) return false;
       if (!list.length) continue;
       const start = q.tracks.length;
       q.auto = q.auto || new Set();
@@ -1999,6 +2130,7 @@ function autoplayMore() {
 }
 // Turning autoplay off takes its upcoming songs out of the queue.
 function autoplayDrop() {
+  cancelAutoplay();
   const q = S.queue;
   if (!q.auto) return;
   q.order = q.order.filter((k, i) => i <= q.pos || !q.auto.has(k));
@@ -2462,10 +2594,10 @@ if ('mediaSession' in navigator) {
 // The song you're on, so it comes back next time. The app keeps it in a file, like the stats,
 // so it doesn't depend on the webview's own storage; localStorage keeps a copy as before.
 function saveLast(final = false) {
-  if (!S.current) return Promise.resolve();
+  if (!S.me || !S.current) return Promise.resolve();
   const t = S.current;
   const v = { t: { id: t.id, kind: 'track', title: t.title, artwork_url: t.artwork_url, duration: t.duration, full_duration: t.full_duration, permalink_url: t.permalink_url, user: t.user && { id: t.user.id, username: t.user.username, avatar_url: t.user.avatar_url }, publisher_metadata: t.publisher_metadata && { artist: t.publisher_metadata.artist } }, pos: (P.resume ? P.resume.pos : audio.currentTime) || 0, q: S.queue.name, at: Date.now() };
-  store.set('cw.last', v);
+  store.set(accountKey('cw.last'), v);
   const body = JSON.stringify(v);
   if (body.length > 15000) return Promise.resolve();
   return fetch('/last', { method: 'POST', headers: { 'content-type': 'application/json' }, body, keepalive: final, signal: AbortSignal.timeout(SAVE_TIMEOUT) }).then(() => {}, () => {});
@@ -2473,7 +2605,19 @@ function saveLast(final = false) {
 // Whichever of the two copies is newer (older versions saved no time: the file wins then).
 async function loadLast() {
   const ok = (l) => !!(l && l.t && l.t.id);
-  const file = await getJSON('/last').catch(() => null), local = store.get('cw.last', null);
+  const listener = S.me;
+  const file = await getJSON('/last').catch(() => null);
+  if (!listener || listener !== S.me) return null;
+  const local = store.get(accountKey('cw.last'), null);
+  // Match a legacy session to its account file before importing shared folder data.
+  const legacy = store.get('cw.last', null);
+  if (ok(file) && file.at && legacy?.at === file.at && legacy.t?.id === file.t.id &&
+      !store.get(accountKey('cw.folders'), null) && !store.get('cw.folderMigration', null)) {
+    S.folders = sanitizeFolders(store.get('cw.folders', []));
+    saveFolders();
+    store.set('cw.folderMigration', true);
+    renderSidebar();
+  }
   if (ok(file) && (!ok(local) || (Number(file.at) || 0) >= (Number(local.at) || 0))) return file;
   return ok(local) ? local : null;
 }
@@ -2493,7 +2637,7 @@ function vizWanted() {
 // Pacing: a timer wakes the page only at the chosen visualizer rate, then one animation frame
 // draws. (Looping on requestAnimationFrame alone wakes the page at the monitor's refresh rate,
 // e.g. 240×/s on a 240 Hz screen, even when most of those frames draw nothing.)
-let vizTimer = 0;
+let vizTimer = 0, lastEqSpectrumDraw = -Infinity;
 function scheduleViz() {
   const gap = 1000 / num(S.set.vizFps, 15, 144, 30) - (performance.now() - lastDraw);
   vizTimer = setTimeout(() => { vizTimer = 0; rafId = requestAnimationFrame(vizLoop); }, Math.max(0, gap - 2));
@@ -2526,16 +2670,20 @@ function vizLoop(now) {
   pulse = pulse * 0.6 + Math.pow(bass, 2.2) * 0.4;
   // opacity/transform only: handled by the compositor, no layout or repaint
   const op = (0.22 + pulse * 0.75).toFixed(2), sc = `scale(${(1.08 + pulse * 0.2).toFixed(3)})`;
-  const imm = document.body.classList.contains('immersive');
-  for (const s of imm ? ['#imm-glow'] : npShown() ? ['#np-glow', '#mini-glow'] : ['#mini-glow']) {
+  const classes = document.body.classList;
+  const imm = classes.contains('immersive'), showRing = !imm && npShown();
+  for (const s of imm ? ['#imm-glow'] : showRing ? ['#np-glow', '#mini-glow'] : ['#mini-glow']) {
     const g = $(s);
     if (g.style.opacity !== op) g.style.opacity = op;
     if (g.style.transform !== sc) g.style.transform = sc;
   }
   if (imm) drawImmersive($('#imm-viz'));
-  else if (npShown()) drawRing($('#ring'));
-  drawBars($('#mini-viz'), 24);
-  if (EQV.open) drawCurve();
+  else if (showRing) drawRing($('#ring'));
+  if (!classes.contains('w-m')) drawBars($('#mini-viz'), 24);
+  if (EQV.open && now - lastEqSpectrumDraw >= 64) {
+    lastEqSpectrumDraw = now;
+    drawCurve();
+  }
 }
 // Canvas sizes come from a ResizeObserver, so drawing never reads layout (no forced style pass).
 const canvasBox = new WeakMap();
@@ -2552,17 +2700,36 @@ function cachedGrad(cv, x, make) {
   if (!cv._g || cv._gk !== key) { cv._g = make(x); cv._gk = key; }
   return cv._g;
 }
-function logBands(count, fMin = 30, fMax = 16000) {
-  const out = new Float32Array(count), binHz = FX.ctx.sampleRate / FX.an.fftSize;
-  for (let i = 0; i < count; i++) {
-    const f0 = fMin * Math.pow(fMax / fMin, i / count), f1 = fMin * Math.pow(fMax / fMin, (i + 1) / count);
-    const b0 = Math.floor(f0 / binHz), b1 = Math.max(b0 + 1, Math.ceil(f1 / binHz));
-    let m = 0;
-    for (let b = b0; b < b1 && b < freq.length; b++) m = Math.max(m, freq[b]);
-    out[i] = m / 255;
+const spectrumBands = new Map();
+let spectrumBinHz = 0, spectrumBinCount = 0;
+function logBands(count) {
+  const binHz = FX.ctx.sampleRate / FX.an.fftSize;
+  if (binHz !== spectrumBinHz || freq.length !== spectrumBinCount) {
+    spectrumBands.clear();
+    spectrumBinHz = binHz;
+    spectrumBinCount = freq.length;
   }
-  return out;
+  let bands = spectrumBands.get(count);
+  if (!bands) {
+    const edges = Array.from({ length: count + 1 }, (_, i) => 30 * Math.pow(16000 / 30, i / count) / binHz);
+    bands = {
+      start: Uint16Array.from(edges.slice(0, -1), f => Math.floor(f)),
+      end: Uint16Array.from(edges.slice(1), (f, i) => Math.min(freq.length, Math.max(Math.floor(edges[i]) + 1, Math.ceil(f)))),
+      values: new Float32Array(count),
+    };
+    spectrumBands.set(count, bands);
+  }
+  for (let i = 0; i < count; i++) {
+    let peak = 0;
+    for (let bin = bands.start[i]; bin < bands.end[i]; bin++) peak = Math.max(peak, freq[bin]);
+    bands.values[i] = peak / 255;
+  }
+  return bands.values;
 }
+const ringDirections = Array.from({ length: 120 }, (_, i) => {
+  const angle = i * Math.PI * 2 / 120 - Math.PI / 2;
+  return [Math.cos(angle), Math.sin(angle)];
+});
 function drawRing(cv) {
   const x = fitCanvas(cv), W = cv.width, c = W / 2;
   x.clearRect(0, 0, W, W);
@@ -2593,8 +2760,7 @@ function drawRing(cv) {
   for (let i = 0; i < n; i++) {
     const v = bands[i < n / 2 ? i : n - 1 - i];
     const len = 4 + Math.pow(v, 1.5) * W * 0.11;
-    const a = (i / n) * Math.PI * 2 - Math.PI / 2;
-    const ca = Math.cos(a), sa = Math.sin(a);
+    const [ca, sa] = ringDirections[i];
     x.moveTo(c + ca * r0, c + sa * r0);
     x.lineTo(c + ca * (r0 + len), c + sa * (r0 + len));
   }
@@ -2860,7 +3026,7 @@ async function submitComment() {
 // d: what Settings shows (the saved stats plus what's counted since). add: only what's counted
 // since the last save; that's all a save sends, and the app adds it to the file. So two Cloudwave
 // pages, or a save that fails and is retried, can never wind the totals back.
-const STATS = { d: null, add: null, loaded: false, appT: 0, lt: 0, cur: null, saving: null, ready: Promise.resolve() };
+const STATS = { d: null, add: null, loaded: false, appT: 0, lt: 0, cur: null, ready: Promise.resolve() };
 const STATS_MAX_TRACKS = 3000, STATS_MAX_ARTISTS = 1500, STATS_MAX_DAYS = 400;
 // Per calendar year (for Wrapped): [plays, ms] per song and artist; this year and last are kept.
 const STATS_YEARS = 2, STATS_YEAR_TRACKS = 1500, STATS_YEAR_ARTISTS = 800;
@@ -2926,7 +3092,7 @@ async function loadStats() {
   }
 }
 // After signing in (or out): counting starts over for that account.
-function statsStart() { STATS.d = null; STATS.add = statsBlank(); STATS.loaded = false; STATS.cur = null; }
+function statsStart() { statsPending.clear(); STATS.d = null; STATS.add = statsBlank(); STATS.loaded = false; STATS.cur = null; }
 // Keeps the file small: the most-listened entries and the last 400 days.
 function pruneStats(d) {
   const trim = (obj, max, ms = (v) => v.ms) => { const k = Object.keys(obj); if (k.length <= max) return; k.sort((a, b) => ms(obj[b]) - ms(obj[a])).slice(max).forEach((x) => delete obj[x]); };
@@ -2983,19 +3149,31 @@ onAudio('seeked', () => { if (STATS.cur && audio.currentTime < 1) STATS.cur = nu
 // wait for one still under way, and uses keepalive so it survives the page closing (Chromium
 // refuses keepalive requests over 64 KB in all, the last song's included).
 const SAVE_TIMEOUT = 10000;
+// A failed request may already have reached disk. Retry the identical batch with
+// its original receipt, keeping new listening time in a separate accumulator.
+const statsPending = new Map();
 function saveStats(final = false) {
-  if (STATS.saving && !final) return STATS.saving;
-  const x = STATS.add;
-  if (!STATS.d || !x || statsEmpty(x)) return STATS.saving || Promise.resolve();
-  STATS.add = statsBlank();
-  const body = JSON.stringify(x);
-  const p = fetch('/stats/add', { method: 'POST', headers: { 'content-type': 'application/json' }, body, keepalive: final && body.length < 48000, signal: AbortSignal.timeout(SAVE_TIMEOUT) })
-    .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); })
-    .then(() => { pruneStats(STATS.d); if (!STATS.loaded) return loadStats(); },
-      () => { if (STATS.add) statsMerge(STATS.add, x); })
-    .finally(() => { if (STATS.saving === p) STATS.saving = null; });
-  STATS.saving = p;
-  return p;
+  if (!STATS.d || !S.me) return Promise.resolve();
+  if (!statsEmpty(STATS.add) && (final || !statsPending.size)) {
+    const batch = crypto.randomUUID();
+    statsPending.set(batch, { body: JSON.stringify({ ...STATS.add, batch }), sending: null });
+    STATS.add = statsBlank();
+  }
+  const requests = [];
+  for (const [id, entry] of statsPending) {
+    if (!entry.sending) {
+      const body = entry.body;
+      entry.sending = fetch('/stats/add', { method: 'POST', headers: { 'content-type': 'application/json' }, body,
+        keepalive: final && new Blob([body]).size < 48000, signal: AbortSignal.timeout(SAVE_TIMEOUT) })
+        .then((r) => {
+          if (!r.ok || !statsPending.delete(id)) return;
+          pruneStats(STATS.d);
+          if (!STATS.loaded) return loadStats();
+        }).catch(() => {}).finally(() => { entry.sending = null; });
+    }
+    requests.push(entry.sending);
+  }
+  return Promise.all(requests);
 }
 setInterval(statsAppTick, 30000);
 setInterval(saveStats, 60000);
@@ -3080,10 +3258,12 @@ async function render() {
   closeNotifPop();
   for (const f of viewCleanup.splice(0)) { try { f(); } catch { /* already gone */ } }
   el.replaceChildren();
+  pruneArtworkObservers();
   el.scrollTop = 0;
   navBtns();
   paintNavActive();
   const v = S.route;
+  if (v.v === 'playlist' && playlistRemoved(v.id)) { go({ v: 'home' }, false, false); return; }
   const fn = VIEWS[v.v] || VIEWS.home;
   try { await fn(el, tok, v); }
   catch (e) {
@@ -3094,7 +3274,7 @@ async function render() {
 const alive = (tok) => tok === viewTok;
 function maybeAutoplay(tracks, ctx) { if (S.autoplay) { S.autoplay = false; playFrom(tracks, 0, ctx); } }
 
-function heroEl({ art, artNode, type, title, sub, round, editArt }) {
+function heroEl({ art, artNode, type, title, sub, round, editArt, cover }) {
   // editArt: your own playlist's cover, with an "Edit photo" veil on hover (artNode, if given,
   // is shown under the veil instead of a picture: the ★ playlists' tiles)
   const a = editArt
@@ -3102,6 +3282,10 @@ function heroEl({ art, artNode, type, title, sub, round, editArt }) {
       artNode || imgEl(art, 'art-edit-img'),
       h('span', { class: 'art-edit-veil' }, h('span', { class: 'art-edit-ic' }, ic('camera')), h('b', { class: 'art-edit-label', text: 'Edit photo' })))
     : artNode || imgEl(art, 'hero-art' + (round ? ' round-art' : ''));
+  if (cover) a.addEventListener('contextmenu', (e) => {
+    const links = coverLinkItems(cover);
+    if (links.length) showMenu(e, links);
+  });
   const el = h('div', { class: 'hero' }, a, h('div', { class: 'hero-meta' }, h('div', { class: 'hero-type' }, ...[].concat(type)), h('div', { class: 'hero-title', text: title }), h('div', { class: 'hero-sub' }, ...[].concat(sub || []))));
   if (art) dominant(art).then((c) => { if (c) el.style.setProperty('--hero', c.join(', ')); });
   return el;
@@ -3302,24 +3486,51 @@ function playlistCard(p) {
   const art = plArt(p, 't300x300');
   const route = { v: 'playlist', id: plKey(p) };
   return h('button', { class: 'card-tile', onclick: () => go(route), oncontextmenu: (e) => playlistMenu(e, p) },
-    imgEl(art, 'ct-art'), h('span', { class: 'mini-play', onclick: (e) => { e.stopPropagation(); go(route, true); } }, ic('play')),
+    art ? imgEl(art, 'ct-art') : libraryArtwork(p, 't300x300', 'ct-art'),
+    h('span', { class: 'mini-play', onclick: (e) => { e.stopPropagation(); go(route, true); } }, ic('play')),
     h('div', { class: 'ct-title', text: p.title || p.short_title || 'Playlist' }),
     h('div', { class: 'ct-sub', text: p.kind === 'system-playlist' ? (p.short_description || p.description || 'Made for you') : `${p.is_album ? 'Album' : 'Playlist'} · ${(p.user && p.user.username) || 'SoundCloud'}` }));
 }
 // A titled, horizontally scrolling row with ‹ › arrows (and an optional "Show all").
 function shelf(title, items, mk, sub, showAll) {
-  const row = cardRow(items, mk);
+  // Give distant shelves a stable footprint without creating hundreds of buttons,
+  // image requests, and event handlers before the listener scrolls to them.
+  const row = h('div', { class: 'cards' });
+  row.style.minHeight = '236px';
+  let mounted = false;
+  const mount = () => {
+    if (mounted) return;
+    mounted = true;
+    io.disconnect();
+    row.style.minHeight = '';
+    row.append(...items.map((item, index, list) => {
+      const card = mk(item, index, list);
+      // The shelf has already been deferred. Start its leading covers before layout.
+      if (index < 6) {
+        const image = card.querySelector('img[loading="lazy"]');
+        if (image) image.loading = 'eager';
+      }
+      return card;
+    }));
+    requestAnimationFrame(paintArrows);
+  };
   const by = (dir) => row.scrollBy({ left: dir * Math.max(200, row.clientWidth * 0.85), behavior: 'smooth' });
   const prev = h('button', { class: 'round sm', title: 'Back', onclick: () => by(-1) }, ic('back'));
   const next = h('button', { class: 'round sm', title: 'More', onclick: () => by(1) }, ic('fwd'));
   const paintArrows = () => { prev.disabled = row.scrollLeft < 4; next.disabled = row.scrollLeft + row.clientWidth >= row.scrollWidth - 4; };
   row.addEventListener('scroll', debounce(paintArrows, 60), { passive: true });
-  requestAnimationFrame(paintArrows);
-  return h('section', { class: 'shelf' },
+  const section = h('section', { class: 'shelf' },
     h('div', { class: 'shelf-head' },
       h('div', { class: 'shelf-titles' }, h('h2', { text: title }), sub ? h('span', { text: sub }) : null),
       h('div', { class: 'shelf-tools' }, showAll ? h('button', { class: 'link', text: 'Show all', onclick: showAll }) : null, prev, next)),
     row);
+  const io = new IntersectionObserver(entries => {
+    if (entries.some(e => e.isIntersecting)) mount();
+  }, { root: $('#view'), rootMargin: '480px 0px' });
+  io.observe(section);
+  section.addEventListener('focusin', mount, { once: true });
+  onViewLeave(() => io.disconnect());
+  return section;
 }
 function anyCard(x, tracks, ctx) {
   if (x.kind === 'track') return trackCard(x, tracks, ctx);
@@ -3344,12 +3555,25 @@ const likedArt = (cls = 'sb-art') => h('div', { class: cls + ' liked-art' }, ic(
 const TOP = 'top';
 const TOP_NAME = '4★ and up';
 // The generated "5★" tile, or the photo you gave that playlist with a small star chip on it.
-const ratedPhoto = (n) => { const id = Number(S.ratedPl[String(n)]); return (id && S.plPhoto.get(id)) || ''; };
+const ratingCoverVersions = new Map();
 function ratedArt(n, cls = 'sb-art') {
-  const label = n === TOP ? '4+' : String(n), photo = ratedPhoto(n);
+  const label = n === TOP ? '4+' : String(n);
+  const id = Number(S.ratedPl[String(n)]);
   const base = cls + ' rated-art' + (n === TOP ? ' top' : '');
-  if (!photo) return h('div', { class: base }, label, ic('star'));
-  return h('div', { class: base + ' has-photo' }, imgEl(artUrl(photo, cls.includes('hero') || cls.includes('art-edit') ? 't500x500' : 'large')), h('span', { class: 'rated-chip' }, label, ic('star')));
+  const art = h('div', { class: base }, label, ic('star'));
+  if (!id) return art;
+  const img = imgEl('');
+  const chip = h('span', { class: 'rated-chip', hidden: true }, label, ic('star'));
+  art.append(img, chip);
+  img.onload = () => { art.classList.add('has-photo'); chip.hidden = false; };
+  img.onerror = () => {
+    img.onerror = () => img.remove();
+    const remote = S.plPhoto.get(id);
+    if (remote) img.src = artUrl(remote, cls.includes('hero') || cls.includes('art-edit') ? 't500x500' : 'large');
+    else img.remove();
+  };
+  img.src = '/ratings/artwork?id=' + id + '&v=' + (ratingCoverVersions.get(id) || 0);
+  return art;
 }
 // One of your ★ playlists (only its photo can be changed here; its songs follow your ratings).
 const ownRatingPl = (p) => !!(p && p.id && S.me && plOwner(p) === S.me.id && Object.values(S.ratedPl).map(Number).includes(Number(p.id)));
@@ -3577,7 +3801,7 @@ const VIEWS = {
     pad.append(tiles);
     tiles.append(tile(likedArt(), 'Liked Songs', () => go({ v: 'liked' }), () => go({ v: 'liked' }, true)));
     for (const n of [TOP, 5, 4, 3, 2, 1]) if (ratedIds(n).length) tiles.append(tile(ratedArt(n), ratedName(n), () => go({ v: 'rated', n }), () => go({ v: 'rated', n }, true)));
-    S.playlists.slice(0, 6).forEach((p) => tiles.append(tile(imgEl(artUrl(p.artwork_url || p.calculated_artwork_url, 'large'), 'sb-art'), p.title || 'Playlist', () => go({ v: 'playlist', id: plKey(p) }), () => go({ v: 'playlist', id: plKey(p) }, true))));
+    S.playlists.slice(0, 6).forEach((p) => tiles.append(tile(libraryArtwork(p, 't120x120'), p.title || 'Playlist', () => go({ v: 'playlist', id: plKey(p) }), () => go({ v: 'playlist', id: plKey(p) }, true))));
     STATS.ready.then(() => { const c = alive(tok) && wrapCard(); if (c) tiles.after(c); });
 
     // Discover shelves, in SoundCloud's order. Each slot fills in independently; empty or
@@ -3588,6 +3812,7 @@ const VIEWS = {
     const ctxHome = (name) => ({ name, route: { v: 'home' } });
 
     api('/me/play-history/tracks?limit=30').then((d) => {
+      if (!alive(tok)) return;
       const ts = uniqueItems(((d && d.collection) || []).map((x) => x.track).filter(isTrack));
       // your history isn't a playlist: play just that song, and Autoplay carries on with similar ones
       fill(sRecent, ts.length ? shelf('Recently Played', ts, (t) => trackCard(t, [t], ctxHome('Recently Played'))) : null);
@@ -3596,6 +3821,7 @@ const VIEWS = {
     // "More of what you like", "Mixed for <you>", "Discover with Stations", charts, … —
     // the same personalised selections SoundCloud's own home page shows.
     api('/mixed-selections?limit=20').then((d) => {
+      if (!alive(tok)) return;
       const sels = ((d && d.collection) || []).filter((s) => s && s.items && Array.isArray(s.items.collection) && s.items.collection.length);
       const frag = sels.map((s) => {
         // SoundCloud repeats entries here (one per listening session), so keep each only once
@@ -3610,16 +3836,19 @@ const VIEWS = {
     }).catch(() => fill(sMixed, null));
 
     Promise.all([api('/me/suggested/users/who_to_follow?view=recommended-first&limit=16'), loadFollowing()]).then(([d]) => {
+      if (!alive(tok)) return;
       const us = ((d && d.collection) || []).map((x) => (x && x.user) || x).filter((u) => u && u.id && u.username && !(S.following && S.following.has(Number(u.id))));
       fill(sFollow, us.length ? shelf('Artists you should follow', us, followCard) : null);
     }).catch(() => fill(sFollow, null));
 
     api(`/users/${S.me.id}/track_likes?limit=24`).then((d) => {
+      if (!alive(tok)) return;
       const ts = ((d && d.collection) || []).map((x) => x.track).filter(isTrack);
       fill(sLikes, ts.length ? shelf(`${fmtCount(S.me.likes_count || ts.length)} Likes`, ts, (t) => trackCard(t, ts, { name: 'Liked Songs', route: { v: 'liked' } }), '', () => go({ v: 'liked' })) : null);
     }).catch(() => fill(sLikes, null));
 
     api('/stream?limit=30').then((d) => {
+      if (!alive(tok)) return;
       const ts = uniqueItems(((d && d.collection) || []).filter((x) => x.track).map((x) => Object.assign(x.track, { _added: x.created_at, _repost: x.type === 'track-repost' && x.user ? x.user.username : null })).filter(isTrack)).slice(0, 16);
       fill(sFeed, ts.length ? shelf('Fresh from your feed', ts, (t) => trackCard(t, ts, { name: 'Your feed', route: { v: 'feed' } }), 'New uploads and reposts from people you follow', () => go({ v: 'feed' })) : null);
     }).catch(() => fill(sFeed, null));
@@ -3643,7 +3872,7 @@ const VIEWS = {
     el.append(spinnerBox());
     const first = (await more()) || [];
     if (!alive(tok)) return;
-    const count = h('span', { text: ` • ${fmtCount(S.me.likes_count || first.length)} songs` });
+    const count = h('span', { class: 'liked-total', text: ` • ${fmtCount(S.me.likes_count || first.length)} songs` });
     const list = trackList(first, ctx, more, { date: 'Date added' });
     const recs = first.length ? recommendSection({
       sub: 'Based on your Liked Songs', ctx: { name: 'Recommended for Liked Songs', route: ctx.route },
@@ -3651,9 +3880,7 @@ const VIEWS = {
       add: async (t) => {
         if (S.liked.has(t.id)) return;
         await api(`/users/${S.me.id}/track_likes/${Number(t.id)}`, 'PUT');
-        S.liked.add(t.id);
-        if (S.me.likes_count) S.me.likes_count++;
-        paintLikes();
+        setLiked(t.id, true);
         t._added = new Date().toISOString();
         list.addTrack(t, true);
         count.textContent = ` • ${fmtCount(S.me.likes_count || first.length)} songs`;
@@ -3683,7 +3910,10 @@ const VIEWS = {
     if (plId) {
       try {
         pl = await api('/playlists/' + Number(plId));
-        if (pl && pl.id && plOwner(pl) === S.me.id) S.plPhoto.set(Number(pl.id), pl.artwork_url || '');
+        if (pl?.id && plOwner(pl) === S.me?.id && pl.artwork_url && S.plPhoto.get(Number(pl.id)) !== pl.artwork_url) {
+          S.plPhoto.set(Number(pl.id), pl.artwork_url);
+          renderRatedSidebar();
+        }
         const order = ((pl && pl.tracks) || []).map((x) => Number(x.id)).filter((id) => inRated(n, S.ratings[String(id)]));
         ids = order.concat(ids.filter((id) => !order.includes(id)));
       } catch { /* offline: local order */ }
@@ -3726,7 +3956,7 @@ const VIEWS = {
     el.replaceChildren(
       heroEl({ artNode: ownRatingPl(pl) ? ratedArt(n, 'art-edit-img') : ratedArt(n, 'hero-art'), editArt: ownRatingPl(pl) ? (btn) => editPlaylistPhoto(pl, btn) : null, type: [top ? 'Smart playlist · every song you rated 4 or 5' : 'Auto-sorted playlist'], title: top ? TOP_NAME : `${n}-Star`,
         sub: [starsEl(() => (top ? 4 : n), null, 'big'), top ? 'and up · ' : '', `${tracks.length} songs · ${fmtTotal(tracks)}`] }),
-      actionsEl(tracks, ctx, [sync, share, cleanup].filter(Boolean)),
+      actionsEl(tracks, ctx, [sync, share, cleanup, pl && copyPlaylistButton(pl)].filter(Boolean)),
       trackList(tracks, ctx, null, { date: 'Released' }));
     maybeAutoplay(tracks, ctx);
   },
@@ -3734,12 +3964,21 @@ const VIEWS = {
   async playlist(el, tok, v) {
     el.append(spinnerBox());
     const sys = String(v.id).startsWith('soundcloud:system-playlists');
-    const p = await api(sys ? `/system-playlists/${enc(v.id)}` : `/playlists/${Number(v.id)}?representation=full`);
+    let p;
+    try {
+      p = await api(playlistPath(v.id));
+    } catch (e) {
+      if (e.status !== 404 || !alive(tok)) throw e;
+      removePlaylistFromLibrary(v.id);
+      toast('This playlist is no longer available.');
+      return;
+    }
     const tracks = await hydrate((p && p.tracks) || []);
     if (!alive(tok)) return;
     const mine = !sys && isMine(p);
     const ctx = { name: p.title || 'Playlist', route: v, ownPl: mine ? Number(p.id) : null };
-    const art = artUrl(p.artwork_url || p.calculated_artwork_url || (tracks[0] && tracks[0].artwork_url), 't500x500');
+    const cover = playlistCover(p, tracks);
+    const art = artUrl(cover, 't500x500');
     const type = [p.is_album ? 'Album' : sys ? 'Made for you' : 'Playlist'];
     if (p.sharing === 'private') type.push(' · ', ic('lock'), 'Private');
     const extra = [];
@@ -3758,6 +3997,7 @@ const VIEWS = {
     }
     if (tracks.length) extra.push(h('button', { class: 'iconbtn', title: 'Add all songs to another playlist', onclick: () => addToPlaylistDialog(tracks) }, ic('plus-c')));
     if (p.permalink_url) extra.push(h('button', { class: 'iconbtn', title: 'Open on SoundCloud', onclick: () => sendIpc('open:' + p.permalink_url) }, ic('ext')));
+    extra.push(copyPlaylistButton(p));
     const owner = p.user ? h('b', { class: 'linky', text: p.user.username || 'SoundCloud', onclick: () => go({ v: 'user', id: p.user.id }) }) : h('b', { text: 'SoundCloud' });
     const countText = () => ` • ${tracks.length} songs, ${fmtTotal(tracks)}`;
     const count = h('span', { text: countText() });
@@ -3777,7 +4017,7 @@ const VIEWS = {
       },
     }) : null;
     el.replaceChildren(
-      heroEl({ art, type, title: p.title || 'Untitled', sub: [owner, count], editArt: mine ? (btn) => editPlaylistPhoto(p, btn) : null }),
+      heroEl({ art, cover, type, title: p.title || 'Untitled', sub: [owner, count], editArt: mine ? (btn) => editPlaylistPhoto(p, btn) : null }),
       actionsEl(tracks, ctx, extra),
       list || h('div', { class: 'empty' }, ic('queue'), h('h3', { text: 'This playlist is empty' }), h('p', { text: 'Right-click any song (or use its ⋯ button) and pick “Add to playlist”.' })));
     if (recs) el.append(recs);
@@ -3955,18 +4195,18 @@ const VIEWS = {
     const pad = h('div', { class: 'view-pad' });
     el.append(pad);
     if (!q) {
-      const recent = store.get('cw.recent', []) || [];
+      const recent = store.get(accountKey('cw.recent'), []) || [];
       pad.append(h('div', { class: 'greeting', text: 'Search SoundCloud' }), h('p', { class: 'np-queue-name', text: 'Songs, albums, playlists and people — no ads, ever.' }));
       if (recent.length) pad.append(h('div', { class: 'section-title', text: 'Recent searches' }), h('div', { class: 'chips wrap' }, ...recent.map((r) => h('button', { class: 'chip', text: r, onclick: () => { $('#search').value = r; go({ v: 'search', q: r, tab: 'all' }); } }))));
       setTimeout(() => $('#search').focus(), 0);
       return;
     }
-    const recent = (store.get('cw.recent', []) || []).filter((r) => r !== q);
+    const recent = (store.get(accountKey('cw.recent'), []) || []).filter((r) => r !== q);
     // typed on from the last one ("hate m" → "hate me love me", or back over a typo): replace it,
     // so half-typed searches don't fill "Recent searches"
     if (typing && recent[0] && (q.startsWith(recent[0]) || recent[0].startsWith(q))) recent.shift();
     recent.unshift(q);
-    store.set('cw.recent', recent.slice(0, 10));
+    store.set(accountKey('cw.recent'), recent.slice(0, 10));
     const tab = SEARCH_TABS.some(([k]) => k === v.tab) ? v.tab : 'all';
     pad.append(h('div', { class: 'chips' }, ...SEARCH_TABS.map(([k, label]) => h('button', { class: 'chip' + (k === tab ? ' on' : ''), text: label, onclick: () => switchRoute({ v: 'search', q, tab: k }) }))));
     const box = h('div', null, spinnerBox());
@@ -4033,22 +4273,84 @@ function renderRatedSidebar() {
   if (!box) return;
   box.replaceChildren(...[TOP, 5, 4, 3, 2, 1].map((n) => {
     const c = ratedIds(n).length, songs = `${c} song${c === 1 ? '' : 's'}`;
-    return h('button', { class: 'sb-item', title: n === TOP ? TOP_NAME : `${n}-Star`, dataset: { key: 'rated:' + n }, onclick: () => go({ v: 'rated', n }), oncontextmenu: (e) => { e.preventDefault(); go({ v: 'rated', n }, true); } },
+    return h('button', { class: 'sb-item', title: n === TOP ? TOP_NAME : `${n}-Star`, dataset: { key: 'rated:' + n }, onclick: () => go({ v: 'rated', n }), oncontextmenu: (e) => {
+      const id = Number(S.ratedPl[String(n)]);
+      if (id) playlistMenu(e, { id, title: ratedName(n), sharing: 'private' });
+      else e.preventDefault();
+    } },
       ratedArt(n), h('div', { class: 'sb-meta' },
         h('div', { class: 'sb-title', text: n === TOP ? TOP_NAME : `${'★'.repeat(n)}${'☆'.repeat(5 - n)}  ${n}-Star` }),
         n === TOP ? h('div', { class: 'sb-sub' }, ic('sparkle'), `Smart · ${songs}`) : h('div', { class: 'sb-sub' }, ic('lock'), `Private · ${songs}`)));
   }));
   paintNavActive();
 }
+const artworkRequests = new WeakMap();
+const pendingArtwork = new WeakMap();
+let artworkObserver;
+const observedArtwork = new Set();
+function unobserveArtwork(tile) {
+  artworkObserver.unobserve(tile);
+  observedArtwork.delete(tile);
+}
+function pruneArtworkObservers() {
+  for (const tile of observedArtwork) if (!tile.isConnected) unobserveArtwork(tile);
+}
+function libraryArtwork(p, size = 't67x67', cls = 'sb-art') {
+  const image = imgEl('');
+  const tile = h('div', { class: cls + ' library-art' }, ic('queue'), image);
+  image.onload = () => tile.classList.add('has-cover');
+  image.onerror = () => tile.classList.remove('has-cover');
+
+  // Do not keep a decoded image attached to every row as the listener scrolls.
+  let visible = false, generation = 0;
+  artworkObserver ??= new IntersectionObserver(entries => {
+    for (const entry of entries) pendingArtwork.get(entry.target)?.(entry.isIntersecting);
+  }, { rootMargin: '100px 0px' });
+  pendingArtwork.set(tile, async (inView) => {
+    if (inView === visible) return;
+    visible = inView;
+    const pass = ++generation;
+    if (!inView) {
+      image.removeAttribute('src');
+      tile.classList.remove('has-cover');
+      return;
+    }
+    const me = S.me;
+    if (!me || !tile.isConnected) return;
+    let cover = playlistCover(p);
+    if (!cover && p.track_count !== 0) {
+      let request = artworkRequests.get(p);
+      if (!request) {
+        request = (async () => {
+          const full = await api(playlistPath(plKey(p)));
+          let cover = playlistCover(full);
+          if (!cover && Array.isArray(full.tracks)) {
+            const refs = full.tracks.filter(t => t?.id).slice(0, 5).map(t => ({ id: t.id }));
+            cover = playlistCover(full, await hydrate(refs));
+          }
+          if (cover) p.calculated_artwork_url = cover;
+          return cover;
+        })().catch(() => { artworkRequests.delete(p); return ''; });
+        artworkRequests.set(p, request);
+      }
+      cover = await request;
+    }
+    if (cover && pass === generation && me === S.me && tile.isConnected) image.src = artUrl(cover, size);
+  });
+  observedArtwork.add(tile);
+  artworkObserver.observe(tile);
+  return tile;
+}
 function sidebarPlaylist(p) {
   const key = plKey(p);
   const b = h('button', { class: 'sb-item', title: p.title || p.short_title || 'Playlist', draggable: 'true', dataset: { key: 'pl:' + key }, onclick: () => go({ v: 'playlist', id: key }), oncontextmenu: (e) => playlistMenu(e, p) },
-    imgEl(artUrl(p.artwork_url || p.calculated_artwork_url || (p.user && p.user.avatar_url), 'large'), 'sb-art'),
+    libraryArtwork(p),
     h('div', { class: 'sb-meta' }, h('div', { class: 'sb-title', text: p.title || p.short_title || 'Playlist' }), h('div', { class: 'sb-sub' }, p.sharing === 'private' ? ic('lock') : null, `${p.is_album ? 'Album' : 'Playlist'} · ${(p.user && p.user.username) || 'SoundCloud'}`)));
   b.addEventListener('dragstart', (e) => { e.dataTransfer.setData(FOLDER_DND, String(key)); e.dataTransfer.effectAllowed = 'move'; document.body.classList.add('dragging-pl'); });
   return b;
 }
 function renderSidebar() {
+  queueMicrotask(pruneArtworkObservers);
   const box = $('#sb-playlists');
   if (!S.playlists.length && !S.folders.length) { box.replaceChildren(h('div', { class: 'sb-group', style: 'text-transform:none;letter-spacing:0', text: 'No playlists yet' })); return; }
   const byKey = new Map(S.playlists.map((p) => [String(plKey(p)), p]));
@@ -4093,8 +4395,8 @@ function sanitizeFolders(v) {
   }
   return out;
 }
-S.folders = sanitizeFolders(store.get('cw.folders', []));
-const saveFolders = () => store.set('cw.folders', S.folders);
+S.folders = [];
+const saveFolders = () => store.set(accountKey('cw.folders'), S.folders);
 const folderOf = (key) => S.folders.find((f) => f.items.includes(String(key))) || null;
 function moveToFolder(key, folderId) {
   key = String(key);
@@ -4158,22 +4460,62 @@ function folderMenu(e, f) {
     }),
   ]);
 }
-async function loadPlaylists() {
-  let items = [];
-  try {
-    const d = await api('/me/library/all?limit=200');
-    items = ((d && d.collection) || []).map((x) => x.playlist || x.system_playlist).filter(Boolean);
-  } catch {
-    try { const d = await api(`/users/${S.me.id}/playlists_without_albums?limit=200`); items = (d && d.collection) || []; } catch { /* none */ }
+// The sidebar opens a fresh playlist by ID. Keep only the metadata it uses,
+// not all the nested tracks or owner profiles from every library page.
+function librarySummary(p) {
+  if (!p) return null;
+  const { id, urn, kind, user_id, title, short_title, is_album,
+    track_count, sharing, permalink_url, user } = p;
+  return { id, urn, kind, user_id, title, short_title, is_album,
+    artwork_url: p.artwork_url, calculated_artwork_url: playlistCover(p),
+    track_count, sharing, permalink_url,
+    user: user && { id: user.id, username: user.username, avatar_url: user.avatar_url } };
+}
+let libraryRequest = 0;
+let deletedPlaylists = new Set();
+const unavailablePlaylists = new Set();
+function playlistRemoved(id) {
+  const key = String(id);
+  return deletedPlaylists.has(key) || unavailablePlaylists.has(key);
+}
+function removePlaylistFromLibrary(id, deleted = false) {
+  const key = String(id);
+  if (deleted) {
+    deletedPlaylists.add(key);
+    store.set(accountKey('cw.deletedPlaylists'), [...deletedPlaylists]);
+  } else {
+    unavailablePlaylists.add(key);
   }
+  S.playlists = S.playlists.filter(p => String(plKey(p)) !== key);
+  S.savedPl.delete(Number(id));
+  S.plPhoto.delete(Number(id));
+  if (deleted) {
+    for (const folder of S.folders) folder.items = folder.items.filter(item => item !== key);
+    saveFolders();
+  }
+  renderSidebar();
+  if (S.route.v === 'playlist' && String(S.route.id) === key) go({ v: 'home' }, false, false);
+}
+async function loadPlaylists() {
+  const request = ++libraryRequest, me = S.me;
+  if (!me) return;
+  let items;
+  try {
+    items = await allPages('/me/library/all?limit=200', x => librarySummary(x.playlist || x.system_playlist),
+      () => request === libraryRequest && me === S.me);
+  } catch {
+    try { items = await allPages(`/users/${me.id}/playlists_without_albums?limit=200`, librarySummary, () => request === libraryRequest && me === S.me); } catch { return; }
+  }
+  if (request !== libraryRequest || me !== S.me) return;
   const rated = ratingPlIds();
   // photos you gave your own playlists (the ★ ones show theirs instead of the generated tile)
-  for (const p of items) if (p.id && p.kind !== 'system-playlist' && plOwner(p) === S.me.id) S.plPhoto.set(Number(p.id), p.artwork_url || '');
+  for (const p of items) if (p.id && p.kind !== 'system-playlist' && plOwner(p) === S.me.id) if (p.artwork_url) S.plPhoto.set(Number(p.id), p.artwork_url);
   const seen = new Set();
-  S.playlists = items.filter((p) => { const k = plKey(p); if (!k || seen.has(k) || rated.has(Number(p.id))) return false; seen.add(k); return true; });
+  S.playlists = items.filter((p) => { const k = plKey(p); if (!k || playlistRemoved(k) || seen.has(k) || rated.has(Number(p.id))) return false; seen.add(k); return true; });
   // anything in your library that you don't own is a playlist/album you saved
   S.savedPl = new Set(S.playlists.filter((p) => p.id && p.kind !== 'system-playlist' && plOwner(p) && plOwner(p) !== S.me.id).map((p) => Number(p.id)));
   renderSidebar();
+  renderRatedSidebar();
 }
 
 // =============================================================================================
@@ -4216,6 +4558,7 @@ function playlistMenu(e, p) {
     isMine(p) ? menuItem(p.sharing === 'private' ? 'globe' : 'lock', p.sharing === 'private' ? 'Make public…' : 'Make private', () => setPlaylistSharing(p, p.sharing !== 'private')) : null,
     p.user ? menuItem('user', 'Go to ' + (p.user.username || 'owner'), () => go({ v: 'user', id: p.user.id })) : null,
     p.permalink_url ? menuItem('ext', 'Open on SoundCloud', () => sendIpc('open:' + p.permalink_url)) : null,
+    canCopyPlaylist(p) ? menuItem('copy', 'Copy playlist', () => copyPlaylist(p)) : null,
   ]);
 }
 // Right-click the playing song's cover (now-playing panel, player bar, immersive mode): save the
@@ -4223,12 +4566,25 @@ function playlistMenu(e, p) {
 // don't have it fall back to 500×500.
 const coverSrc = (t) => (t && (t.artwork_url || (t.user && t.user.avatar_url))) || '';
 const COVER_SIZES = ['original', 't500x500'];
+function coverLinkItems(src) {
+  let link;
+  try {
+    const url = new URL(artRaw(src, 't500x500'));
+    if (url.protocol !== 'https:' || !url.hostname.endsWith('.sndcdn.com')) return [];
+    link = url.href;
+  } catch { return []; }
+  return [
+    menuItem('link', 'Copy image link', () => navigator.clipboard.writeText(link).then(() => toast('Image link copied'), () => toast('Clipboard unavailable', true))),
+    menuItem('ext', 'Open in browser', () => sendIpc('open:' + link)),
+  ];
+}
 function coverMenu(e) {
   const t = S.current;
   if (!coverSrc(t)) return;
   showMenu(e, [
     menuItem('download', 'Save image', () => saveCover(t)),
     menuItem('copy', 'Copy image', () => copyCover(t)),
+    ...coverLinkItems(coverSrc(t)),
   ]);
 }
 async function saveCover(t) {
@@ -4379,6 +4735,7 @@ function curvePeak() {
 }
 
 const EQV = { open: false, canvas: null };
+let eqCurveCache = null;
 function drawCurve() {
   const cv = EQV.canvas;
   if (!EQV.open || !cv || !cv.isConnected) return;
@@ -4401,9 +4758,20 @@ function drawCurve() {
   for (const f of [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000]) { const px = fx(f); x.beginPath(); x.moveTo(px, 0); x.lineTo(px, H); x.stroke(); x.fillText(f >= 1000 ? f / 1000 + 'k' : String(f), px + 3 * dpr, H - 4 * dpr); }
   for (const db of [-12, -6, 0, 6, 12]) { const py = fy(db); x.strokeStyle = db === 0 ? 'rgba(127,127,127,.4)' : 'rgba(127,127,127,.18)'; x.beginPath(); x.moveTo(0, py); x.lineTo(W, py); x.stroke(); x.fillText((db > 0 ? '+' : '') + db, 4 * dpr, py - 3 * dpr); }
   // response (includes preamp)
-  const st = eqStages(), coef = st.map((s) => coeffs(s, fs)), pre = S.eq.enabled ? S.eq.preamp : 0;
-  const pts = [];
-  for (let px = 0; px <= W; px += 2 * dpr) { const f = 20 * Math.pow(1000, px / W); let db = pre; for (const c of coef) db += magDb(c, f, fs); pts.push([px, fy(clamp(db, -R * 1.1, R * 1.1))]); }
+  const stages = eqStages(), pre = S.eq.enabled ? S.eq.preamp : 0;
+  const key = JSON.stringify([W, H, dpr, fs, pre, stages]);
+  if (eqCurveCache?.key !== key) {
+    const coefficients = stages.map(stage => coeffs(stage, fs));
+    const points = [];
+    for (let px = 0; px <= W; px += 2 * dpr) {
+      const frequency = 20 * Math.pow(1000, px / W);
+      let db = pre;
+      for (const coefficient of coefficients) db += magDb(coefficient, frequency, fs);
+      points.push([px, fy(clamp(db, -R * 1.1, R * 1.1))]);
+    }
+    eqCurveCache = { key, points };
+  }
+  const pts = eqCurveCache.points;
   const g = x.createLinearGradient(0, 0, W, 0); g.addColorStop(0, TC.a); g.addColorStop(1, TC.b);
   x.beginPath(); pts.forEach(([a, b], i) => (i ? x.lineTo(a, b) : x.moveTo(a, b)));
   x.lineTo(W, fy(0)); x.lineTo(0, fy(0)); x.closePath();
@@ -4664,7 +5032,7 @@ function appearanceTab(body) {
   const artNow = () => (S.set.art === 'cover' || S.set.art === 'square' ? S.set.art : 'disc');
   const spinRow = toggleRow('Spinning cover', 'Album art spins like a record while playing.', 'spin');
   spinRow.hidden = artNow() === 'square';
-  const artSeg = h('div', { class: 'seg' }, ...[['disc', 'Legacy'], ['cover', 'New'], ['square', 'Square']].map(([v, label]) => h('button', {
+  const artSeg = h('div', { class: 'seg' }, ...[['disc', 'Legacy'], ['cover', 'New'], ['square', 'Original square']].map(([v, label]) => h('button', {
     text: label, class: artNow() === v ? 'on' : '',
     onclick: (ev) => {
       S.set.art = v; saveSettings(); applyAppearance();
@@ -4688,7 +5056,7 @@ function appearanceTab(body) {
     toggleRow('Glass panels', 'Frosted, translucent panels over the ambient background.', 'glass'),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Transparency' }), h('span', { text: 'Makes the theme’s panels see-through so the ambient colour shows behind them. 0% is the theme as designed. Themes with a background picture use their own Panels slider.' })), h('div', { class: 'cpair' }, see, seeLabel)),
     toggleRow('Adaptive colours', 'Tint the background with the current cover art.', 'adaptive'),
-    h('div', { class: 'row seg-row' }, h('div', { class: 'lbl' }, h('b', { text: 'Album art' }), h('span', { text: 'Legacy shows the cover as a vinyl record, with grooves and a hole in the middle. New shows just the cover art. Square shows the original square picture, which doesn’t spin. Right-click a cover to save or copy it.' })), artSeg),
+    h('div', { class: 'row seg-row' }, h('div', { class: 'lbl' }, h('b', { text: 'Album art' }), h('span', { text: 'Legacy shows the cover as a vinyl record, with grooves and a hole in the middle. New shows just the cover art. Original square shows the full cover without spinning. Right-click a cover for image options.' })), artSeg),
     spinRow,
     toggleRow('Audio visualizer', 'Spectrum ring around the cover, bar meter and bass glow.', 'viz', wakeViz),
     toggleRow('Background motion', 'Slowly drifting ambient colour blobs.', 'motion'),
@@ -5151,6 +5519,256 @@ function themeEditor(body, existing) {
   setTimeout(() => name.focus(), 0);
 }
 
+// Spotify's Account data archive can contain several Playlist*.json files.
+function spotifyPlaylists(data) {
+  if (!Array.isArray(data?.playlists)) throw new Error('Choose a Playlist JSON file from your Spotify Account data export.');
+  return data.playlists.filter(p => p && Array.isArray(p.items)).map(p => ({
+    name: String(p.name || 'Spotify playlist'),
+    items: p.items.map(item => ({
+      title: typeof item?.track?.trackName === 'string' ? item.track.trackName.trim() : '',
+      artist: typeof item?.track?.artistName === 'string' ? item.track.artistName.trim() : '',
+      duration: Number(item?.track?.durationMs) || 0,
+      label: item?.episode?.episodeName || item?.localTrack?.trackName || item?.localTrack || 'Unsupported item',
+    })),
+  }));
+}
+
+function spotifyText(text) {
+  return String(text || '').normalize('NFKD').toLowerCase().replace(/\p{M}/gu, '')
+    .replace(/['’]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+function spotifyTitle(title) {
+  return String(title || '')
+    .replace(/\s*[([]\s*(?:feat\.?|ft\.?|featuring|prod\.?|produced by)\s+[^)\]]*[)\]]/gi, '')
+    .replace(/\s+(?:[-–—]\s*)?(?:feat\.?|ft\.?|featuring|prod\.?|produced by)\s+.*$/i, '')
+    .trim();
+}
+
+const spotifyCompact = text => spotifyText(text).replace(/ /g, '');
+
+function spotifyPlayable(t) {
+  const id = Number(t?.id);
+  return Number.isSafeInteger(id) && id > 0 && playable(t) &&
+    t.policy !== 'BLOCK' && t.policy !== 'SNIP' && t.streamable !== false;
+}
+
+function spotifyMatch(track, candidates) {
+  const title = spotifyCompact(spotifyTitle(track.title)), artist = spotifyCompact(track.artist);
+  if (!title || !artist) return null;
+  let best = null, bestScore = 0;
+  for (const t of candidates) {
+    if (!spotifyPlayable(t)) continue;
+    const candidateTitle = spotifyCompact(spotifyTitle(t.title));
+    const owner = [tArtist(t), t.user?.username, t.user?.full_name, t.user?.permalink].map(spotifyCompact);
+    const duration = Number(t.full_duration || t.duration) || 0;
+    const diff = track.duration && duration ? Math.abs(track.duration - duration) : null;
+    if (diff !== null && diff > Math.max(10000, track.duration * 0.1)) continue;
+    let score = 0;
+    if (candidateTitle === title && owner.includes(artist)) score = 100;
+    else if (candidateTitle === artist + title) score = 85;
+    else if (candidateTitle === title && diff !== null && diff <= 4500 &&
+             ['official', 'topic', 'archive'].some(suffix => owner.includes(artist + suffix))) score = 75;
+    if (!score) continue;
+    if (spotifyCompact(t.title) === spotifyCompact(track.title)) score += 12;
+    if (diff !== null) score += Math.max(0, 10 - diff / 1000);
+    if (score > bestScore) { best = t; bestScore = score; }
+  }
+  return best;
+}
+
+async function spotifySearch(track, signal) {
+  if (!track.title || !track.artist) return { match: null, suggestions: [] };
+  const cleanTitle = spotifyTitle(track.title);
+  const queries = new Set([track.artist + ' ' + track.title, track.artist + ' ' + cleanTitle, cleanTitle]);
+  const candidates = new Map();
+  for (const query of queries) {
+    if (signal.aborted) return { match: null, suggestions: [] };
+    const results = await api('/search/tracks?limit=20&q=' + enc(query), 'GET', undefined, signal);
+    for (const t of results?.collection || []) if (spotifyPlayable(t)) candidates.set(Number(t.id), t);
+    const match = spotifyMatch(track, candidates.values());
+    if (match) return { match, suggestions: [] };
+  }
+  const title = spotifyCompact(cleanTitle);
+  const suggestions = [...candidates.values()].filter(t => {
+    const candidate = spotifyCompact(spotifyTitle(t.title));
+    return candidate === title || (title.length >= 5 && candidate.includes(title));
+  }).slice(0, 4);
+  return { match: null, suggestions };
+}
+
+function spotifyPlaylistId(link) {
+  try {
+    const url = new URL(link.trim());
+    if (url.protocol !== 'https:' || url.host !== 'open.spotify.com' || url.username || url.password) return null;
+    return url.pathname.match(/^\/(?:intl-[a-zA-Z-]+\/)?(?:embed\/)?playlist\/([A-Za-z0-9]{22})\/?$/)?.[1] || null;
+  } catch { return null; }
+}
+
+function spotifyImportDialog() {
+  const account = S.me;
+  if (!account) return;
+  const link = h('input', { type: 'url', class: 'field wide', placeholder: 'https://open.spotify.com/playlist/…', 'aria-label': 'Spotify playlist link' });
+  const loadLink = h('button', { class: 'btn', text: 'Load playlist' });
+  const file = h('input', { type: 'file', accept: '.json,application/json', 'aria-label': 'Spotify playlist JSON file' });
+  const picker = h('select', { class: 'field wide', 'aria-label': 'Spotify playlist', hidden: true });
+  const status = h('p', { class: 'help', role: 'status' });
+  const missing = h('details', { hidden: true });
+  const find = h('button', { class: 'btn', text: 'Find matches', disabled: true });
+  const create = h('button', { class: 'btn primary', text: 'Create private playlist', disabled: true });
+  const cancel = h('button', { class: 'btn', text: 'Close', onclick: () => close() });
+  let playlists = [], preview = null, search = null, saving = false;
+  const close = openDialog('Import Spotify playlist (Beta)', [
+    h('p', { class: 'help', text: 'Paste a public Spotify playlist link to load the tracks Spotify shares publicly.' }),
+    link, loadLink,
+    h('details', null, h('summary', { text: 'Use a Spotify export instead' }),
+      h('p', { class: 'help', text: 'Download your Account data from Spotify, unzip it, then choose a Playlist JSON file.' }),
+      h('button', { class: 'link', onclick: () => sendIpc('open:https://www.spotify.com/account/privacy/') }, 'Open Spotify privacy settings'),
+      file),
+    picker, status, missing,
+  ], [cancel, find, create], 'spotify-import', () => {
+    if (saving) return false;
+    search?.abort();
+    return true;
+  });
+  const reset = () => {
+    preview = null;
+    create.disabled = true;
+    missing.hidden = true;
+    status.textContent = '';
+  };
+  const showPlaylists = (items) => {
+    reset();
+    playlists = items;
+    picker.replaceChildren(...items.map((p, index) => h('option', { value: index, text: p.name + ' (' + p.items.length + ' items)' })));
+    picker.hidden = !items.length;
+    find.disabled = !items.length;
+  };
+  picker.onchange = reset;
+  loadLink.onclick = async () => {
+    const id = spotifyPlaylistId(link.value);
+    showPlaylists([]);
+    if (!id) { status.textContent = 'Paste a full Spotify playlist link from open.spotify.com.'; return; }
+    search = new AbortController();
+    const { signal } = search;
+    link.disabled = loadLink.disabled = file.disabled = true;
+    cancel.textContent = 'Cancel';
+    status.textContent = 'Loading playlist from Spotify…';
+    try {
+      const result = await getJSON('/import/spotify?id=' + id, { signal });
+      if (signal.aborted || S.me !== account) return;
+      showPlaylists(spotifyPlaylists(result));
+      status.textContent = playlists[0]?.items.length
+        ? 'Spotify shared ' + playlists[0].items.length + ' items. Choose Find matches to continue.'
+        : 'Spotify didn’t share any tracks from this playlist.';
+    } catch (e) {
+      if (!signal.aborted) status.textContent = e.message;
+    } finally {
+      search = null;
+      link.disabled = loadLink.disabled = file.disabled = false;
+      cancel.textContent = 'Close';
+    }
+  };
+  link.oninput = () => showPlaylists([]);
+  link.onkeydown = (e) => { if (e.key === 'Enter' && !loadLink.disabled) loadLink.click(); };
+  file.onchange = async () => {
+    showPlaylists([]);
+    link.value = '';
+    link.disabled = loadLink.disabled = true;
+    const selected = file.files[0];
+    if (!selected) { link.disabled = loadLink.disabled = false; return; }
+    try {
+      if (selected.size > 20 * 1024 * 1024) throw new Error('Choose a Playlist JSON file under 20 MB.');
+      const parsed = spotifyPlaylists(JSON.parse((await selected.text()).replace(/^\uFEFF/, '')));
+      if (file.files[0] !== selected) return;
+      showPlaylists(parsed);
+      if (!playlists.length) status.textContent = 'This file contains no playlists.';
+    } catch (e) {
+      if (file.files[0] === selected) status.textContent = e instanceof SyntaxError ? 'This file is not valid JSON.' : e.message;
+    } finally {
+      if (file.files[0] === selected) link.disabled = loadLink.disabled = false;
+    }
+  };
+  find.onclick = async () => {
+    const playlist = playlists[Number(picker.value)];
+    if (!playlist || search) return;
+    reset();
+    search = new AbortController();
+    const { signal } = search;
+    link.disabled = loadLink.disabled = file.disabled = picker.disabled = find.disabled = true;
+    cancel.textContent = 'Cancel';
+    const resolved = [], missed = [], matches = new Map();
+    try {
+      for (let offset = 0; offset < playlist.items.length; offset += 3) {
+        if (signal.aborted || S.me !== account) return;
+        const batch = playlist.items.slice(offset, offset + 3);
+        status.textContent = 'Matching tracks on SoundCloud · ' + offset + ' of ' + playlist.items.length;
+        const results = await Promise.all(batch.map(track => {
+          const key = JSON.stringify([track.title, track.artist, track.duration]);
+          if (!matches.has(key)) matches.set(key, spotifySearch(track, signal));
+          return matches.get(key);
+        }));
+        results.forEach(({ match, suggestions }, i) => {
+          const index = offset + i, track = batch[i];
+          resolved[index] = match ? Number(match.id) : null;
+          if (!match) missed.push({ index, suggestions, label: track.title ? track.artist + ' – ' + track.title : String(track.label) });
+        });
+      }
+      if (signal.aborted || S.me !== account) return;
+      const title = Array.from(playlist.name.replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim() || 'Spotify playlist').slice(0, 100).join('');
+      const refreshPreview = () => {
+        const ids = resolved.filter(id => id !== null);
+        const skipped = playlist.items.length - ids.length;
+        status.textContent = ids.length + ' ready to import · ' + skipped + ' skipped';
+        if (ids.length > 500) status.textContent += '. SoundCloud allows up to 500 tracks in one playlist.';
+        preview = { title, tracks: ids };
+        create.disabled = !ids.length || ids.length > 500;
+      };
+      if (missed.length) {
+        missing.replaceChildren(h('summary', { text: 'Review unmatched tracks' }),
+          h('ul', null, ...missed.slice(0, 100).map(({ index, label, suggestions }) => {
+            if (!suggestions.length) return h('li', { text: label });
+            const choice = h('select', { class: 'field wide', 'aria-label': 'SoundCloud match for ' + label },
+              h('option', { value: '', text: 'Skip this track' }),
+              ...suggestions.map(t => h('option', { value: t.id, text: t.title + ' · ' + tArtist(t) })));
+            choice.onchange = () => { resolved[index] = Number(choice.value) || null; refreshPreview(); };
+            return h('li', null, h('span', { text: label }), choice);
+          })));
+        if (missed.length > 100) missing.append(h('p', { text: 'Showing the first 100 unmatched tracks.' }));
+        missing.hidden = false;
+      }
+      refreshPreview();
+    } catch (e) {
+      if (!signal.aborted) {
+        search?.abort();
+        status.textContent = 'SoundCloud search failed. Try again. ' + e.message;
+      }
+    } finally {
+      search = null;
+      link.disabled = loadLink.disabled = file.disabled = picker.disabled = find.disabled = false;
+      cancel.textContent = 'Close';
+    }
+  };
+  create.onclick = async () => {
+    if (!preview || create.disabled || S.me !== account) return;
+    saving = true;
+    link.disabled = loadLink.disabled = file.disabled = picker.disabled = find.disabled = create.disabled = cancel.disabled = true;
+    try {
+      const result = await post('/pl/copy', preview);
+      saving = false;
+      close();
+      closeModal();
+      toast('Imported “' + preview.title + '” as a private playlist');
+      loadPlaylists();
+      go({ v: 'playlist', id: result.id });
+    } catch (e) {
+      saving = false;
+      link.disabled = loadLink.disabled = file.disabled = picker.disabled = find.disabled = create.disabled = cancel.disabled = false;
+      status.textContent = 'Couldn’t create the playlist. ' + e.message;
+    }
+  };
+}
+
 function accountTab(body) {
   const me = S.me || {};
   body.append(
@@ -5161,9 +5779,12 @@ function accountTab(body) {
     h('h4', { text: 'Star ratings' }),
     h('p', { class: 'help', text: `Each rating level has its own private SoundCloud playlist (★1–★5), and “${TOP_NAME}” collects every song rated 4 or 5. Changing a rating moves the song between them; clearing it removes it. Ratings are also kept locally so they survive offline.` }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Rated songs' }), h('span', { text: [5, 4, 3, 2, 1].map((n) => `${n}★ ${ratedIds(n).length}`).join(' · ') + ` · ${TOP_NAME} ${ratedIds(TOP).length}` }))),
+    h('h4', { text: 'Playlist import' }),
+    h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Spotify import · Beta feature' }), h('span', { text: 'Import from a public Spotify playlist link or a Spotify export.' })),
+      h('button', { class: 'btn small', onclick: spotifyImportDialog }, 'Import from Spotify')),
     h('h4', { text: 'Session' }),
     h('div', { class: 'row' }, h('div', { class: 'lbl' }, h('b', { text: 'Sign out' }), h('span', { text: 'Deletes the encrypted session and wipes the sign-in browser profile.' })),
-      h('button', { class: 'btn danger', onclick: async () => { await saveLast(); await saveStats(); statsStart(); try { await post('/logout', {}); } catch { /* ignore */ } sendIpc('purge-login'); audio.pause(); closeModal(); S.me = null; showGate('Signed out. Restart Cloudwave to sign in with a different account.'); } }, 'Sign out')),
+      h('button', { class: 'btn danger', onclick: async () => { await saveLast(); await saveStats(true); try { await post('/logout', {}); statsStart(); } catch { toast('Sign out failed. Try again.', true); return; } sendIpc('purge-login'); audio.pause(); closeModal(); cancelAutoplay(); S.me = null; S.current = null; flushSettings(); location.reload(); } }, 'Sign out')),
   );
   $$('.acc-av', body).forEach((i) => { i.style.cssText = 'width:56px;height:56px;border-radius:50%'; });
 }
@@ -5273,12 +5894,12 @@ function wrapCard() {
   const now = new Date();
   if (!(now.getMonth() === 11 || (now.getMonth() === 0 && now.getDate() <= 15))) return null;
   const Y = wrapYear(), w = wrapData(Y);
-  if (!w || w.ms < WRAP_MIN_MS || store.get('cw.wrapHide', 0) === Y) return null;
+  if (!w || w.ms < WRAP_MIN_MS || store.get(accountKey('cw.wrapHide'), 0) === Y) return null;
   const card = h('div', { class: 'wrap-card' },
     h('span', { class: 'wrap-card-ic' }, ic('sparkle')),
     h('div', { class: 'wrap-card-txt' }, h('b', { text: `Your ${Y} Wrapped is here` }), h('span', { text: 'Your top songs, top artist and listening year, all in one place.' })),
     h('button', { class: 'btn', onclick: () => openWrapped(Y) }, 'Open Wrapped'),
-    h('button', { class: 'round ghost', title: 'Hide until next year', 'aria-label': 'Hide until next year', onclick: () => { store.set('cw.wrapHide', Y); card.remove(); } }, ic('x')));
+    h('button', { class: 'round ghost', title: 'Hide until next year', 'aria-label': 'Hide until next year', onclick: () => { store.set(accountKey('cw.wrapHide'), Y); card.remove(); } }, ic('x')));
   return card;
 }
 function openWrapped(Y = wrapYear()) {
@@ -5547,7 +6168,7 @@ function statsSection() {
           await saveStats();
           const fresh = statsBlank();
           try { await post('/stats', fresh); } catch (e) { return toast('Couldn’t reset your stats: ' + e.message, true); }
-          STATS.d = fresh; STATS.add = statsBlank(); STATS.loaded = true; STATS.cur = null;
+          statsPending.clear(); STATS.d = fresh; STATS.add = statsBlank(); STATS.loaded = true; STATS.cur = null;
           paint();
           toast('Stats reset');
         } }, 'Reset')));
@@ -5891,6 +6512,7 @@ window.cw = {
 };
 // The song you're on and the stats, before Cloudwave closes or restarts (waits 1.5 s at most).
 function saveUntilClose() {
+  flushSettings();
   return Promise.race([Promise.all([saveLast(true), saveStats(true)]), new Promise((r) => setTimeout(r, 1500))]);
 }
 async function quitApp() {
@@ -5908,6 +6530,10 @@ function setFocused(f) {
 async function startApp(me) {
   if (S.me) return; // already started (a background retry and "Sign in" can both arrive)
   S.me = me;
+  const deleted = store.get(accountKey('cw.deletedPlaylists'), []);
+  deletedPlaylists = new Set(Array.isArray(deleted) ? deleted.map(String) : []);
+  unavailablePlaylists.clear();
+  S.folders = sanitizeFolders(store.get(accountKey('cw.folders'), []));
   document.body.classList.remove('gated');
   const av = $('#avatar');
   if (me.avatar_url) av.src = artUrl(me.avatar_url, 'large');
@@ -5944,7 +6570,20 @@ async function startApp(me) {
 // =============================================================================================
 // Wiring
 // =============================================================================================
+// Ask WebView2 to shed idle caches, then restore its normal budget on interaction.
+function watchActivity() {
+  let idle = false, timer;
+  function active() {
+    if (idle) { sendIpc('page-active'); idle = false; }
+    clearTimeout(timer);
+    timer = setTimeout(() => { idle = true; sendIpc('page-idle'); }, 10000);
+  }
+  for (const event of ['pointerdown', 'keydown', 'scroll', 'focus', 'resize'])
+    window.addEventListener(event, active, { capture: true, passive: true });
+  active();
+}
 function wire() {
+  watchActivity();
   // window chrome
   $('#titlebar').addEventListener('mousedown', (e) => {
     if (e.button !== 0 || e.target.closest('button, input, label, a, select')) return;
@@ -6056,7 +6695,7 @@ function wire() {
   document.addEventListener('contextmenu', (e) => { if (!e.target.closest('input, textarea')) e.preventDefault(); });
   $('#view').addEventListener('scroll', closeMenu, { passive: true });
   document.addEventListener('keydown', onKey);
-  window.addEventListener('beforeunload', () => { statsAppTick(); saveLast(true); saveStats(true); });
+  window.addEventListener('beforeunload', () => { flushSettings(); statsAppTick(); saveLast(true); saveStats(true); });
   setInterval(() => { if (!audio.paused) saveLast(); }, 15000);
 }
 let immersiveFs = false;
@@ -6139,7 +6778,7 @@ async function boot() {
   renderQueuePanel();
   renderRatedSidebar();
   sendTray();
-  sendAutostart();
+  if (!window.cloudwavePreview) sendAutostart();
   // The native window reports focus via cw.onFocus; these are a fallback inside the webview.
   setFocused(document.hasFocus());
   window.addEventListener('focus', () => setFocused(true));
@@ -6155,7 +6794,7 @@ async function boot() {
   else if (s && s.has_token) retrySession(0);
   else showGate('');
   // a moment after startup, so it never slows down opening the app
-  if (S.set.updates !== false) setTimeout(() => checkForUpdates(false), 2500);
+  if (!window.cloudwavePreview && S.set.updates !== false) setTimeout(() => checkForUpdates(false), 2500);
 }
 boot();
 })();

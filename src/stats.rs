@@ -49,6 +49,10 @@ pub struct Year {
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Stats {
     v: u8,
+    #[serde(skip)]
+    batch: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    receipts: Vec<String>,
     since: u64,
     #[serde(rename = "appMs")]
     app_ms: u64,
@@ -100,6 +104,8 @@ impl Stats {
     pub fn blank(now_ms: u64) -> Stats {
         Stats {
             v: 1,
+            batch: String::new(),
+            receipts: Vec::new(),
             since: now_ms,
             app_ms: 0,
             listen_ms: 0,
@@ -118,6 +124,10 @@ impl Stats {
             return None;
         }
         let mut s = Stats::blank(num(x.get("since")));
+        s.batch = text(x.get("batch"), 64);
+        if let Some(ids) = x["receipts"].as_array() {
+            s.receipts = ids.iter().take(128).map(|id| text(Some(id), 64)).collect();
+        }
         s.app_ms = num(x.get("appMs"));
         s.listen_ms = num(x.get("listenMs"));
         s.plays = num(x.get("plays"));
@@ -139,6 +149,17 @@ impl Stats {
             .map(|(k, v)| (k.clone(), Year { from: num(v.get("from")), ms: num(v.get("ms")), plays: num(v.get("plays")), tracks: pairs(v.get("tracks")), artists: pairs(v.get("artists")) }))
             .collect();
         Some(s)
+    }
+
+    // Persist the receipt and totals in the same atomic file replacement.
+    pub fn add_once(&mut self, d: &Stats) -> bool {
+        if !d.batch.is_empty() {
+            if self.receipts.contains(&d.batch) { return false; }
+            self.receipts.insert(0, d.batch.clone());
+            self.receipts.truncate(128);
+        }
+        self.add(d);
+        true
     }
 
     /// Adds what the page counted since its last save. Names and pictures come from the newer one.
@@ -223,6 +244,20 @@ impl Stats {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn retry_after_restart_counts_once() {
+        let mut s = Stats::blank(1);
+        let mut d = delta(100, "42", 80, 1);
+        d.batch = "first".into();
+        assert!(s.add_once(&d));
+        let mut s = Stats::parse(&serde_json::from_slice(&s.to_json()).unwrap()).unwrap();
+        assert!(!s.add_once(&d));
+        assert_eq!(s.plays, 1);
+        d.batch = "second".into();
+        assert!(s.add_once(&d));
+        assert_eq!(s.plays, 2);
+    }
 
     fn delta(app: u64, track: &str, ms: u64, plays: u64) -> Stats {
         Stats::parse(&json!({

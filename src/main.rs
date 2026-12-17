@@ -423,7 +423,7 @@ fn open_login(
 }
 
 /// Hidden soundcloud.com page used to send account changes (see BRIDGE_JS). Created on demand,
-/// closed after a couple of idle minutes. Shown only when SoundCloud asks for a security check.
+/// closed after a short idle period. Shown only when SoundCloud asks for a security check.
 struct Bridge {
     window: Window,
     webview: WebView,
@@ -435,7 +435,7 @@ struct Bridge {
     last_used: Instant,
 }
 
-const BRIDGE_IDLE: Duration = Duration::from_secs(120);
+const BRIDGE_IDLE: Duration = Duration::from_secs(12);
 const BRIDGE_CONNECT: Duration = Duration::from_secs(25);
 // A tiny soundcloud.com document: gives the bridge SoundCloud's origin and cookies without
 // running the whole SoundCloud web app in the background.
@@ -538,7 +538,7 @@ impl Drop for TrayPopup {
 /// Mini player size in logical pixels (scaled for the monitor it opens on).
 const POP_W: f64 = 340.0;
 const POP_H: f64 = 150.0;
-const POP_IDLE: Duration = Duration::from_secs(90);
+const POP_IDLE: Duration = Duration::from_secs(15);
 /// How long "Exit" waits for the page to save the last song and stats before quitting anyway.
 const EXIT_GRACE: Duration = Duration::from_millis(2500);
 
@@ -730,6 +730,22 @@ fn wait_for_profile(profile: &std::path::Path) {
     }
 }
 
+// Separate artwork from playback and control traffic so a large library cannot stall audio.
+type ProtocolJob = Box<dyn FnOnce() + Send>;
+fn protocol_workers(count: usize) -> std::sync::mpsc::Sender<ProtocolJob> {
+    let (tx, rx) = std::sync::mpsc::channel::<ProtocolJob>();
+    let rx = Arc::new(std::sync::Mutex::new(rx));
+    for _ in 0..count {
+        let rx = rx.clone();
+        std::thread::spawn(move || loop {
+            let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            let Ok(run) = job else { break };
+            run();
+        });
+    }
+    tx
+}
+
 fn main() {
     // Started by the previous version right after an update: let it close first.
     if let Some(pid) = std::env::args().find_map(|a| a.strip_prefix("--updated-from=").and_then(|p| p.parse::<u32>().ok())) {
@@ -809,6 +825,9 @@ fn main() {
     let mut main_ctx = WebContext::new(Some(data_dir.join("webview")));
     let st = state.clone();
     let ipc_proxy = proxy.clone();
+    let images = protocol_workers(4);
+    let streams = protocol_workers(3);
+    let requests = protocol_workers(6);
     let webview = WebViewBuilder::new_with_web_context(&mut main_ctx)
         .with_url(APP_URL)
         .with_https_scheme(true)
@@ -819,11 +838,16 @@ fn main() {
         .with_default_context_menus(cfg!(debug_assertions))
         .with_asynchronous_custom_protocol("app".into(), move |_id, req, responder| {
             let st = st.clone();
-            std::thread::spawn(move || {
-                let r = st.handle(req);
-                responder.respond(r);
-            });
+            let pool = match req.uri().path() {
+                "/img" => &images,
+                "/media" | "/resolve" => &streams,
+                _ => &requests,
+            };
+            let _ = pool.send(Box::new(move || responder.respond(st.handle(req))));
         })
+        .with_initialization_script(if std::env::args().any(|a| a == "--preview") {
+            "window.cloudwavePreview = true;"
+        } else { "" })
         .with_initialization_script(DIAG_JS)
         .with_ipc_handler(move |req| {
             if req.uri().to_string().starts_with(APP_URL) {
@@ -869,10 +893,10 @@ fn main() {
     let mut mini_at: Option<(i32, i32)> = None;
     let mut np_state = String::from("{}"); // last now-playing state from the page, for the mini player
     let mut exit_at: Option<Instant> = None;
-    // A minute after the window loses focus (you're in another app, it's still on screen) the
+    // Shortly after the window loses focus (you're in another app, it's still on screen) the
     // page is asked to use less memory, which drops Chromium's image and GPU caches like
     // minimizing does; it's back to normal as soon as the window has focus again.
-    const AWAY_TRIM: Duration = Duration::from_secs(60);
+    const AWAY_TRIM: Duration = Duration::from_secs(8);
     let mut trim_at: Option<Instant> = None;
     let mut trimmed = false;
 
@@ -1033,6 +1057,18 @@ fn main() {
                 }
             }
             Event::UserEvent(UserEvent::Ipc(msg)) => match msg.as_str() {
+                "page-idle" => {
+                    if !trimmed && window.is_visible() && !window.is_minimized() {
+                        let _ = webview.set_memory_usage_level(MemoryUsageLevel::Low);
+                        trimmed = true;
+                    }
+                }
+                "page-active" => {
+                    if trimmed && window.is_visible() && !window.is_minimized() {
+                        let _ = webview.set_memory_usage_level(MemoryUsageLevel::Normal);
+                        trimmed = false;
+                    }
+                }
                 "min" => window.set_minimized(true),
                 "max" => window.set_maximized(!window.is_maximized()),
                 "close" => close_main(control_flow),
@@ -1357,7 +1393,7 @@ fn main() {
                 close_bridge(&mut bridge, "Couldn't connect to SoundCloud — please try again");
             } else if b.ready && b.pending.is_empty() && !b.visible && now >= b.last_used + BRIDGE_IDLE {
                 bridge = None;
-            } else {
+            } else if !b.ready || (b.pending.is_empty() && !b.visible) {
                 bridge_deadline = Some(b.last_used + if b.ready { BRIDGE_IDLE } else { BRIDGE_CONNECT });
             }
         }

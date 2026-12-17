@@ -60,8 +60,15 @@ struct UserRatings {
 
 #[derive(Serialize, Deserialize, Default)]
 struct RatingsFile {
-    #[serde(default)]
     users: BTreeMap<String, UserRatings>,
+}
+
+fn read_ratings(path: &Path) -> Result<RatingsFile, &'static str> {
+    match std::fs::read(path) {
+        Ok(data) => serde_json::from_slice(&data).map_err(|_| "Invalid ratings.json. Sync paused to protect your ratings."),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(RatingsFile::default()),
+        Err(_) => Err("Cannot read ratings.json. Sync paused until the file is accessible."),
+    }
 }
 
 struct ImgCache {
@@ -145,6 +152,34 @@ fn media_host_ok(u: &Url) -> bool {
 
 /// SoundCloud image CDN hosts.
 /// Playlist title: trimmed, 1–100 chars, no control characters.
+fn spotify_embed_playlist(html: &str, id: &str) -> Option<Value> {
+    let json = html.split("<script").skip(1).find_map(|script| {
+        let (tag, content) = script.split_once('>')?;
+        tag.split_ascii_whitespace()
+            .any(|attr| matches!(attr, "id=\"__NEXT_DATA__\"" | "id='__NEXT_DATA__'"))
+            .then(|| content.split_once("</script>").map(|(data, _)| data))
+            .flatten()
+    })?;
+    let data: Value = serde_json::from_str(json).ok()?;
+    let entity = data.pointer("/props/pageProps/state/data/entity")?;
+    if entity["uri"].as_str()? != format!("spotify:playlist:{id}") {
+        return None;
+    }
+    let entries = entity["trackList"].as_array()?;
+    let items: Vec<_> = entries.iter().map(|item| {
+        let title = item["title"].as_str().unwrap_or("");
+        if item["uri"].as_str().is_some_and(|uri| uri.starts_with("spotify:track:")) {
+            let artist = item["subtitle"].as_str().unwrap_or("");
+            let artist = artist.split(",\u{a0}").next().unwrap_or(artist);
+            json!({ "track": { "trackName": title, "artistName": artist, "durationMs": item["duration"].as_u64().unwrap_or(0) } })
+        } else {
+            json!({ "episode": { "episodeName": title } })
+        }
+    }).collect();
+    let name = entity["name"].as_str().or_else(|| entity["title"].as_str()).unwrap_or("Spotify playlist");
+    Some(json!({ "playlists": [{ "name": name, "items": items }] }))
+}
+
 fn clean_title(s: &str) -> Option<String> {
     let t: String = s.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string();
     (!t.is_empty() && t.chars().count() <= 100).then_some(t)
@@ -699,17 +734,13 @@ impl State {
         self.dir.join("ratings.json")
     }
 
-    fn load_ratings(&self) -> RatingsFile {
-        std::fs::read(self.ratings_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    fn load_ratings(&self) -> Result<RatingsFile, &'static str> {
+        read_ratings(&self.ratings_path())
     }
 
-    fn save_ratings(&self, f: &RatingsFile) {
-        if let Ok(b) = serde_json::to_vec_pretty(f) {
-            let _ = write_atomic(&self.ratings_path(), &b);
-        }
+    fn save_ratings(&self, f: &RatingsFile) -> Result<(), &'static str> {
+        let data = serde_json::to_vec(f).map_err(|_| "Could not encode ratings")?;
+        write_atomic(&self.ratings_path(), &data).map_err(|_| "Could not save ratings. Check disk space and permissions.")
     }
 
     /// A playlist as SoundCloud returns it, or None if it doesn't exist (any more).
@@ -892,7 +923,7 @@ impl State {
     fn sync_ratings(&self) -> Value {
         let _g = self.rate_lock.lock().unwrap();
         let Some(uid) = self.my_id() else { return json!({ "error": "not_logged_in" }) };
-        let mut file = self.load_ratings();
+        let mut file = match self.load_ratings() { Ok(f) => f, Err(e) => return json!({ "error": e }) };
         let mut ur = file.users.get(&uid.to_string()).cloned().unwrap_or_default();
 
         // 1. read every rating playlist on the account (all or nothing)
@@ -1016,7 +1047,7 @@ impl State {
         // 6. the smart "4★ and up" playlist follows the ratings just decided
         self.sync_top_logged(&mut ur, Some(&found), &mut warnings);
         file.users.insert(uid.to_string(), ur.clone());
-        self.save_ratings(&file);
+        if let Err(e) = self.save_ratings(&file) { return json!({ "error": e }); }
         json!({
             "ok": true, "warnings": warnings, "ratings": ur.ratings, "playlists": ur.playlists,
             "retired": ur.retired, "merged": merged_ok.len(), "added": added, "removed": removed, "changed": changed
@@ -1037,7 +1068,7 @@ impl State {
         let Ok(R { id: pid }) = serde_json::from_slice::<R>(body) else { return err(400, "bad request") };
         let Some(uid) = self.my_id() else { return err(401, "not_logged_in") };
         let _g = self.rate_lock.lock().unwrap();
-        let mut file = self.load_ratings();
+        let mut file = match self.load_ratings() { Ok(f) => f, Err(e) => return err(503, e) };
         let mut ur = file.users.get(&uid.to_string()).cloned().unwrap_or_default();
         if !ur.retired.contains(&pid) || ur.playlists.values().any(|&p| p == pid) {
             return err(403, "Only old duplicate rating playlists can be deleted");
@@ -1051,7 +1082,7 @@ impl State {
             // already gone on SoundCloud
             ur.retired.remove(&pid);
             file.users.insert(uid.to_string(), ur.clone());
-            self.save_ratings(&file);
+            if let Err(e) = self.save_ratings(&file) { return err(503, e); }
             return json_resp(200, &json!({ "ok": true, "retired": ur.retired }));
         }
         if s != 200 {
@@ -1073,7 +1104,7 @@ impl State {
             Ok((s, _)) if (200..300).contains(&s) || s == 404 => {
                 ur.retired.remove(&pid);
                 file.users.insert(uid.to_string(), ur.clone());
-                self.save_ratings(&file);
+                if let Err(e) = self.save_ratings(&file) { return err(503, e); }
                 json_resp(200, &json!({ "ok": true, "retired": ur.retired }))
             }
             Ok((s, b)) => err(502, &self.api_failure("DELETE", &path, s, &b)),
@@ -1102,10 +1133,11 @@ impl State {
     fn rate(&self, tid: u64, stars: u8) -> Value {
         let _g = self.rate_lock.lock().unwrap();
         let Some(uid) = self.my_id() else { return json!({ "error": "not_logged_in" }) };
-        let mut file = self.load_ratings();
+        let mut file = match self.load_ratings() { Ok(f) => f, Err(e) => return json!({ "error": e }) };
         let mut ur = file.users.get(&uid.to_string()).cloned().unwrap_or_default();
         let key = tid.to_string();
         let old = ur.ratings.get(&key).copied().unwrap_or(0);
+        let pending = ur.unsynced.contains(&tid);
         if stars == 0 {
             ur.ratings.remove(&key);
         } else {
@@ -1127,24 +1159,9 @@ impl State {
                     warnings.push(format!("Couldn't sync {stars}-star playlist: {e}"));
                 }
             }
-            if ok {
-                ur.unsynced.remove(&tid);
-            } else {
+            // Only a full reconciliation can confirm earlier removals across all playlists.
+            if !ok || pending {
                 ur.unsynced.insert(tid);
-            }
-            // SoundCloud is accepting writes again: catch up on earlier failures (bounded per call).
-            if ok {
-                let pending: Vec<u64> = ur.unsynced.iter().copied().take(10).collect();
-                for p in pending {
-                    let r = ur.ratings.get(&p.to_string()).copied().unwrap_or(0);
-                    let res = if (1..=5).contains(&r) { self.add_to_rating_playlist(&mut ur, r, p) } else { Ok(()) };
-                    match res {
-                        Ok(()) => {
-                            ur.unsynced.remove(&p);
-                        }
-                        Err(_) => break,
-                    }
-                }
             }
         }
         // only a move across the 4-star line changes the smart playlist (or retrying a failure)
@@ -1152,8 +1169,8 @@ impl State {
             self.sync_top_logged(&mut ur, None, &mut warnings);
         }
         file.users.insert(uid.to_string(), ur.clone());
-        self.save_ratings(&file);
-        json!({ "ok": true, "stars": stars, "warnings": warnings, "ratings": ur.ratings, "playlists": ur.playlists })
+        if let Err(e) = self.save_ratings(&file) { return json!({ "error": e }); }
+        json!({ "ok": true, "pending": !ur.unsynced.is_empty(), "stars": stars, "warnings": warnings, "ratings": ur.ratings, "playlists": ur.playlists })
     }
 
     // ---- request router -----------------------------------------------------------------------
@@ -1228,6 +1245,9 @@ impl State {
             ("POST", "/stats/add") => self.r_stats_add(req.body()),
             ("GET", "/last") => self.r_last_get(),
             ("POST", "/last") => self.r_last_put(req.body()),
+            ("GET", "/import/spotify") => self.r_spotify_playlist(&req),
+            ("POST", "/pl/copy") => self.r_pl("copy", req.body()),
+            ("GET", "/ratings/artwork") => self.r_rating_artwork(&req),
             ("POST", "/pl/create") => self.r_pl("create", req.body()),
             ("POST", "/pl/add") => self.r_pl("add", req.body()),
             ("POST", "/pl/remove") => self.r_pl("remove", req.body()),
@@ -1472,17 +1492,18 @@ impl State {
                 };
                 let ct = ct.to_string();
                 let data = Arc::new(b);
-                let mut c = self.img.lock().unwrap();
-                c.bytes += data.len();
-                c.map.insert(key.clone(), (ct.clone(), data.clone()));
-                c.order.push_back(key);
-                while c.bytes > 64 << 20 || c.order.len() > 600 {
-                    if let Some(k) = c.order.pop_front() {
-                        if let Some((_, d)) = c.map.remove(&k) {
-                            c.bytes -= d.len();
+                // A concurrent request may already have cached this URL. Count it once.
+                // Full-resolution cover exports should not evict the thumbnail cache.
+                if data.len() <= 512 << 10 {
+                    let mut c = self.img.lock().unwrap();
+                    if !c.map.contains_key(&key) {
+                        c.bytes += data.len();
+                        c.map.insert(key.clone(), (ct.clone(), data.clone()));
+                        c.order.push_back(key);
+                        while c.bytes > 8 << 20 || c.order.len() > 256 {
+                            let Some(k) = c.order.pop_front() else { break };
+                            if let Some((_, d)) = c.map.remove(&k) { c.bytes -= d.len(); }
                         }
-                    } else {
-                        break;
                     }
                 }
                 (ct, data)
@@ -1499,7 +1520,7 @@ impl State {
 
     fn r_ratings(&self) -> Resp {
         let Some(uid) = self.my_id() else { return json_resp(200, &json!({ "ratings": {}, "playlists": {} })) };
-        let f = self.load_ratings();
+        let f = match self.load_ratings() { Ok(f) => f, Err(e) => return err(503, e) };
         let ur = f.users.get(&uid.to_string()).cloned().unwrap_or_default();
         json_resp(200, &json!({ "ratings": ur.ratings, "playlists": ur.playlists, "retired": ur.retired }))
     }
@@ -1509,18 +1530,18 @@ impl State {
     // change playlists, and they only act on playlists the signed-in user owns, never on the
     // star-rating playlists (those are managed exclusively by `rate`).
 
-    fn rating_playlist_ids(&self, uid: u64) -> BTreeSet<u64> {
-        self.load_ratings()
+    fn rating_playlist_ids(&self, uid: u64) -> Result<BTreeSet<u64>, &'static str> {
+        Ok(self.load_ratings()?
             .users
             .get(&uid.to_string())
             .map(|u| u.playlists.values().copied().chain(u.retired.iter().copied()).collect())
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
     /// Fetches a playlist and checks it may be edited: owned by the user and not a rating playlist.
     /// Returns (track ids, title, sharing).
     fn editable_playlist(&self, uid: u64, pid: u64) -> Result<(Vec<u64>, String, String), (u16, String)> {
-        if self.rating_playlist_ids(uid).contains(&pid) {
+        if self.rating_playlist_ids(uid).map_err(|e| (503, e.to_string()))?.contains(&pid) {
             return Err((403, "Star-rating playlists are managed automatically".into()));
         }
         let (s, b) = self.api_call("GET", &format!("/playlists/{pid}"), None).map_err(|e| (502, e))?;
@@ -1547,6 +1568,29 @@ impl State {
 
     /// New cover photo for one of your playlists. The UI sends a JPEG it re-encoded itself (never
     /// the picked file); it goes to SoundCloud the way soundcloud.com does it: base64 `image_data`.
+    fn rating_artwork_path(&self, uid: u64, pid: u64) -> PathBuf {
+        self.dir.join(format!("rating-cover-{uid}-{pid}.jpg"))
+    }
+
+    fn r_rating_artwork(&self, req: &Request<Vec<u8>>) -> Resp {
+        let Some(uid) = self.my_id() else { return err(401, "not_logged_in") };
+        let Some(pid) = query_param(req, "id").and_then(|id| id.parse::<u64>().ok()) else {
+            return err(400, "missing playlist id");
+        };
+        match std::fs::read(self.rating_artwork_path(uid, pid)) {
+            Ok(jpeg) if jpeg.len() <= MAX_ARTWORK && looks_like_jpeg(&jpeg) => {
+                Response::builder()
+                    .status(200)
+                    .header("Content-Type", "image/jpeg")
+                    .header("Cache-Control", "no-store")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .body(Cow::Owned(jpeg))
+                    .unwrap()
+            }
+            _ => err(404, "no saved artwork"),
+        }
+    }
+
     fn r_pl_artwork(&self, req: &Request<Vec<u8>>) -> Resp {
         let body = req.body();
         if body.len() > MAX_ARTWORK {
@@ -1561,7 +1605,8 @@ impl State {
         let Some(uid) = self.my_id() else { return err(401, "not_logged_in") };
         // Your ★ playlists may get a photo too (only the photo: their songs, title and sharing
         // stay managed by the ratings). Any other playlist must be one you can edit.
-        let managed = self.load_ratings().users.get(&uid.to_string()).map(|u| u.playlists.values().any(|&p| p == pid)).unwrap_or(false);
+        let file = match self.load_ratings() { Ok(f) => f, Err(e) => return err(503, e) };
+        let managed = file.users.get(&uid.to_string()).map(|u| u.playlists.values().any(|&p| p == pid)).unwrap_or(false);
         if managed {
             let owner = match self.playlist_get(pid) {
                 Ok(Some(v)) => v.get("user_id").and_then(|x| x.as_u64()).or_else(|| v.pointer("/user/id").and_then(|x| x.as_u64())),
@@ -1574,13 +1619,38 @@ impl State {
         } else if let Err((s, m)) = self.editable_playlist(uid, pid) {
             return err(s, &m);
         }
-        let body = json!({ "image_data": base64(body) });
+        let artwork = body;
+        let body = json!({ "image_data": base64(artwork) });
         match self.api_json("PUT", &format!("/playlists/soundcloud:playlists:{pid}/artwork"), Some(&body)) {
             Ok(v) => {
                 let art = v.get("artwork_url").and_then(|a| a.as_str()).unwrap_or("");
-                json_resp(200, &json!({ "ok": true, "artwork_url": art }))
+                let saved_locally = if managed {
+                    let _g = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    write_atomic(&self.rating_artwork_path(uid, pid), artwork).is_ok()
+                } else {
+                    false
+                };
+                json_resp(200, &json!({ "ok": true, "artwork_url": art, "saved_locally": saved_locally }))
             }
             Err(e) => err(502, &e),
+        }
+    }
+
+    fn r_spotify_playlist(&self, req: &Request<Vec<u8>>) -> Resp {
+        let Some(id) = query_param(req, "id").filter(|id| id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric())) else {
+            return err(400, "Invalid Spotify playlist ID");
+        };
+        let url = format!("https://open.spotify.com/embed/playlist/{id}");
+        let html = match self.get_text(&url, 6 << 20) {
+            Ok(html) => html,
+            Err(e) if e == "HTTP 404" || e == "HTTP 403" => {
+                return err(404, "Spotify did not share this playlist. Use a public playlist link or a Spotify export.");
+            }
+            Err(_) => return err(502, "Could not reach Spotify. Try again or use a Spotify export."),
+        };
+        match spotify_embed_playlist(&html, &id) {
+            Some(data) => json_resp(200, &data),
+            None => err(422, "Spotify did not provide the track list. Try the Spotify export option."),
         }
     }
 
@@ -1616,13 +1686,13 @@ impl State {
         }
         let fail = |(s, m): (u16, String)| err(s, &m);
 
-        if op == "create" {
+        if op == "create" || op == "copy" {
             let Some(title) = title else { return err(400, "missing title") };
             let mut seen = BTreeSet::new();
-            let ids: Vec<u64> = tracks.into_iter().filter(|t| seen.insert(*t)).collect();
+            let ids = if op == "copy" { tracks } else { tracks.into_iter().filter(|t| seen.insert(*t)).collect() };
             let body = json!({ "playlist": {
                 "title": title,
-                "sharing": sharing.unwrap_or("private"),
+                "sharing": if op == "copy" { "private" } else { sharing.unwrap_or("private") },
                 "tracks": ids,
                 "_resource_type": "playlist"
             }});
@@ -1702,7 +1772,7 @@ impl State {
         }
         let v = self.rate(r.id, r.stars);
         if v.get("error").is_some() {
-            return json_resp(401, &v);
+            return json_resp(if v["error"] == "not_logged_in" { 401 } else { 503 }, &v);
         }
         json_resp(200, &v)
     }
@@ -1725,7 +1795,7 @@ impl State {
         };
         let Some(uid) = self.my_id() else { return err(401, "not_logged_in") };
         let _g = self.rate_lock.lock().unwrap();
-        let file = self.load_ratings();
+        let file = match self.load_ratings() { Ok(f) => f, Err(e) => return err(503, e) };
         let Some(pid) = file.users.get(&uid.to_string()).and_then(|u| u.playlists.get(TOP_KEY)).copied() else {
             return err(404, "The 4★ and up playlist is created with your first 4 or 5-star rating");
         };
@@ -1841,7 +1911,7 @@ impl State {
             Ok(None) => crate::stats::Stats::blank(now_ms()),
             Err(()) => return err(503, "stats_busy"), // the UI keeps the counts and tries again
         };
-        s.add(&d);
+        if !s.add_once(&d) { return json_resp(200, &json!({ "ok": true })); }
         match write_atomic(&path, &s.to_json()) {
             Ok(_) => json_resp(200, &json!({ "ok": true })),
             Err(_) => err(503, "stats_busy"),
@@ -2197,6 +2267,50 @@ fn font_type(b: &[u8]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spotify_embed_uses_playlist_metadata_only() {
+        let id = "37i9dQZF1DXcBWIGoYBM5M";
+        let data = json!({ "props": { "pageProps": { "state": { "data": { "entity": {
+            "uri": format!("spotify:playlist:{id}"),
+            "name": "Sample playlist",
+            "trackList": [
+                { "uri": "spotify:track:abc", "title": "Song", "subtitle": "Artist,\u{a0}Guest", "audioPreview": {"url":"ignored"} },
+                { "uri": "spotify:episode:def", "title": "Podcast" }
+            ]
+        } } } } } });
+        let html = format!(r#"<script src="unused"></script><script id="__NEXT_DATA__" type="application/json">{data}</script>"#);
+        let got = spotify_embed_playlist(&html, id).unwrap();
+        assert_eq!(got["playlists"][0]["name"], "Sample playlist");
+        assert_eq!(got["playlists"][0]["items"][0], json!({"track": {"trackName": "Song", "artistName": "Artist", "durationMs": 0}}));
+        assert_eq!(got["playlists"][0]["items"][1]["episode"]["episodeName"], "Podcast");
+        assert!(spotify_embed_playlist(&html, "wrong-id").is_none());
+        assert!(spotify_embed_playlist("<script>bad</script>", id).is_none());
+        if let Some(path) = std::env::var_os("CW_SPOTIFY_TEST_FIXTURE") {
+            let html = std::fs::read_to_string(path).unwrap();
+            let live = spotify_embed_playlist(&html, id).unwrap();
+            assert!(!live["playlists"][0]["items"].as_array().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn unreadable_ratings_are_not_empty() {
+        let path = std::env::temp_dir().join(format!("cw-ratings-{}-{}.json", std::process::id(), now_ms()));
+        assert!(read_ratings(&path).unwrap().users.is_empty());
+        for body in ["{", "{}", "null"] {
+            std::fs::write(&path, body).unwrap();
+            assert!(read_ratings(&path).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn pending_removal_beats_stale_remote_rating() {
+        let remote = BTreeMap::from([(42, BTreeSet::from([5]))]);
+        let pending = BTreeSet::from([42]);
+        assert!(decide_ratings(&BTreeMap::new(), &remote, &pending).is_empty());
+    }
 
     #[test]
     fn stats_file_is_never_mistaken_for_empty() {

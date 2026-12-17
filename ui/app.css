@@ -107,17 +107,17 @@ img { display: block; }
 #ambient { position: fixed; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; }
 /* Soft gradients instead of blur filters (no per-frame blur work). They only drift while music plays
    in a focused window, so the glass panels above them can stay cached the rest of the time. */
-#ambient .blob { position: absolute; border-radius: 50%; --c: var(--dyn); background: radial-gradient(closest-side, rgba(var(--c), .9), rgba(var(--c), .35) 45%, rgba(var(--c), 0)); opacity: .38; animation: drift1 26s steps(312) infinite alternate; animation-play-state: paused; will-change: transform; }
-/* ~12 fps: blobs drift <10 px/s so the steps are invisible, but each step re-blurs the glass above them */
+#ambient .blob { position: absolute; border-radius: 50%; --c: var(--dyn); background: radial-gradient(closest-side, rgba(var(--c), .9), rgba(var(--c), .35) 45%, rgba(var(--c), 0)); opacity: .38; animation: drift1 26s steps(156) infinite alternate; animation-play-state: paused; }
+/* Each ambient step can repaint the frosted panels. Update the slow drift at 6 fps. */
 #ambient .b1 { width: 80vw; height: 80vw; left: -25vw; top: -40vw; }
-#ambient .b2 { width: 65vw; height: 65vw; right: -20vw; bottom: -32vw; background: radial-gradient(closest-side, color-mix(in srgb, var(--accent-2) 80%, transparent), transparent); opacity: .16; animation-name: drift2; animation-duration: 32s; animation-timing-function: steps(384); }
-#ambient .b3 { width: 50vw; height: 50vw; left: 35vw; top: 25vh; background: radial-gradient(closest-side, color-mix(in srgb, var(--accent) 80%, transparent), transparent); opacity: .08; animation-duration: 40s; animation-timing-function: steps(480); animation-direction: alternate-reverse; }
+#ambient .b2 { width: 65vw; height: 65vw; right: -20vw; bottom: -32vw; background: radial-gradient(closest-side, color-mix(in srgb, var(--accent-2) 80%, transparent), transparent); opacity: .16; animation-name: drift2; animation-duration: 32s; animation-timing-function: steps(192); }
+#ambient .b3 { width: 50vw; height: 50vw; left: 35vw; top: 25vh; background: radial-gradient(closest-side, color-mix(in srgb, var(--accent) 80%, transparent), transparent); opacity: .08; animation-duration: 40s; animation-timing-function: steps(240); animation-direction: alternate-reverse; }
 #ambient .grain { position: absolute; inset: 0; opacity: .05; background-image: radial-gradient(rgba(255,255,255,.6) .5px, transparent .6px); background-size: 3px 3px; }
 #ambient .scan { display: none; }
 @keyframes drift1 { to { transform: translate(12vw, 10vh) scale(1.15); } }
 @keyframes drift2 { to { transform: translate(-14vw, -8vh) scale(1.2); } }
 body.is-playing.focused:not(.no-motion) #ambient .blob { animation-play-state: running; }
-body.no-motion #ambient .blob { animation: none; }
+body.no-motion #ambient .blob, body:not(.is-playing) #ambient .blob { animation: none; }
 body.no-adaptive #ambient .b1 { --c: 255, 90, 31; opacity: .16; }
 body.gated #ambient, body.gated #layout, body.gated #player { visibility: hidden; }
 /* custom theme picture: static, dimmed toward the theme background, optional blur */
@@ -1237,3 +1237,43 @@ body:not(.focused) .shelf-skel { animation-play-state: paused; }
 #usage i { font-style: normal; font-size: 10px; font-weight: 700; letter-spacing: .5px; color: var(--fg-mute); }
 #usage b { font-weight: 700; min-width: 3ch; }
 body.gated #usage { display: none; }
+@property --copy-progress {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 0%;
+}
+.copy-progress { display: grid; justify-items: center; gap: 14px; padding: 18px 0; text-align: center; }
+.copy-progress-ring {
+  width: 96px;
+  height: 96px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: conic-gradient(var(--accent) var(--copy-progress), var(--bg-4) 0);
+  transition: --copy-progress .35s ease;
+}
+.copy-progress-ring > span {
+  width: 82px;
+  height: 82px;
+  display: grid;
+  place-items: center;
+  border-radius: inherit;
+  background: var(--solid);
+  font-weight: 800;
+}
+@media (prefers-reduced-motion: reduce) { .copy-progress-ring { transition: none; } }
+
+.rated-chip[hidden] { display: none; }
+
+.library-art > * { grid-area: 1 / 1; }
+.library-art > img { opacity: 0; }
+.library-art.has-cover > img { opacity: 1; }
+.library-art.has-cover > .ic { visibility: hidden; }
+
+.spotify-import [hidden] { display: none; }
+.spotify-import details ul { max-height: 160px; overflow: auto; }
+.spotify-import input[type="file"] { display: block; margin: 12px 0; max-width: 100%; }
+
+.library-art.ct-art { display: grid; place-items: center; overflow: hidden; }
+.library-art.ct-art > img { width: 100%; height: 100%; object-fit: cover; }
+.spotify-import details li > select { margin: 4px 0 8px; }
