@@ -5553,23 +5553,33 @@ function spotifyPlayable(t) {
     t.policy !== 'BLOCK' && t.policy !== 'SNIP' && t.streamable !== false;
 }
 
+function spotifyArtistEvidence(t, artist) {
+  const user = t.user;
+  const username = spotifyCompact(user?.username);
+  const handle = spotifyCompact(user?.permalink);
+  const displayName = spotifyCompact(user?.full_name);
+  const credit = spotifyCompact(t.publisher_metadata?.artist);
+  const verified = user?.verified === true;
+  if (verified && [username, handle, displayName].includes(artist)) return 3;
+  if (verified && credit === artist) return 2; // Label or distributor with a matching credit.
+  if (username === artist && (!handle || handle === artist) && (!credit || credit === artist)) return 1;
+  return 0;
+}
+
 function spotifyMatch(track, candidates) {
   const title = spotifyCompact(spotifyTitle(track.title)), artist = spotifyCompact(track.artist);
   if (!title || !artist) return null;
   let best = null, bestScore = 0;
   for (const t of candidates) {
     if (!spotifyPlayable(t)) continue;
+    const evidence = spotifyArtistEvidence(t, artist);
+    if (!evidence) continue;
     const candidateTitle = spotifyCompact(spotifyTitle(t.title));
-    const owner = [tArtist(t), t.user?.username, t.user?.full_name, t.user?.permalink].map(spotifyCompact);
+    if (candidateTitle !== title && candidateTitle !== artist + title) continue;
     const duration = Number(t.full_duration || t.duration) || 0;
     const diff = track.duration && duration ? Math.abs(track.duration - duration) : null;
     if (diff !== null && diff > Math.max(10000, track.duration * 0.1)) continue;
-    let score = 0;
-    if (candidateTitle === title && owner.includes(artist)) score = 100;
-    else if (candidateTitle === artist + title) score = 85;
-    else if (candidateTitle === title && diff !== null && diff <= 4500 &&
-             ['official', 'topic', 'archive'].some(suffix => owner.includes(artist + suffix))) score = 75;
-    if (!score) continue;
+    let score = evidence * 100;
     if (spotifyCompact(t.title) === spotifyCompact(track.title)) score += 12;
     if (diff !== null) score += Math.max(0, 10 - diff / 1000);
     if (score > bestScore) { best = t; bestScore = score; }
@@ -5580,20 +5590,24 @@ function spotifyMatch(track, candidates) {
 async function spotifySearch(track, signal) {
   if (!track.title || !track.artist) return { match: null, suggestions: [] };
   const cleanTitle = spotifyTitle(track.title);
-  const queries = new Set([track.artist + ' ' + track.title, track.artist + ' ' + cleanTitle, cleanTitle]);
+  const artist = spotifyCompact(track.artist);
+  const queries = new Set([track.artist + ' ' + track.title, track.artist + ' ' + cleanTitle,
+    cleanTitle + ' ' + track.artist, cleanTitle]);
   const candidates = new Map();
+  let match = null;
   for (const query of queries) {
     if (signal.aborted) return { match: null, suggestions: [] };
     const results = await api('/search/tracks?limit=20&q=' + enc(query), 'GET', undefined, signal);
     for (const t of results?.collection || []) if (spotifyPlayable(t)) candidates.set(Number(t.id), t);
-    const match = spotifyMatch(track, candidates.values());
-    if (match) return { match, suggestions: [] };
+    match = spotifyMatch(track, candidates.values());
+    if (match && spotifyArtistEvidence(match, artist) === 3) break;
   }
+  if (match) return { match, suggestions: [] };
   const title = spotifyCompact(cleanTitle);
   const suggestions = [...candidates.values()].filter(t => {
     const candidate = spotifyCompact(spotifyTitle(t.title));
     return candidate === title || (title.length >= 5 && candidate.includes(title));
-  }).slice(0, 4);
+  }).sort((a, b) => spotifyArtistEvidence(b, artist) - spotifyArtistEvidence(a, artist)).slice(0, 4);
   return { match: null, suggestions };
 }
 
@@ -5614,12 +5628,12 @@ function spotifyImportDialog() {
   const picker = h('select', { class: 'field wide', 'aria-label': 'Spotify playlist', hidden: true });
   const status = h('p', { class: 'help', role: 'status' });
   const missing = h('details', { hidden: true });
-  const find = h('button', { class: 'btn', text: 'Find matches', disabled: true });
+  const find = h('button', { class: 'btn', text: 'Smart Scan', disabled: true });
   const create = h('button', { class: 'btn primary', text: 'Create private playlist', disabled: true });
   const cancel = h('button', { class: 'btn', text: 'Close', onclick: () => close() });
   let playlists = [], preview = null, search = null, saving = false;
   const close = openDialog('Import Spotify playlist (Beta)', [
-    h('p', { class: 'help', text: 'Paste a public Spotify playlist link to load the tracks Spotify shares publicly.' }),
+    h('p', { class: 'help', text: 'Paste a public Spotify playlist link. Smart Scan prioritizes matching artists and leaves uncertain uploads for review.' }),
     link, loadLink,
     h('details', null, h('summary', { text: 'Use a Spotify export instead' }),
       h('p', { class: 'help', text: 'Download your Account data from Spotify, unzip it, then choose a Playlist JSON file.' }),
@@ -5659,7 +5673,7 @@ function spotifyImportDialog() {
       if (signal.aborted || S.me !== account) return;
       showPlaylists(spotifyPlaylists(result));
       status.textContent = playlists[0]?.items.length
-        ? 'Spotify shared ' + playlists[0].items.length + ' items. Choose Find matches to continue.'
+        ? 'Spotify shared ' + playlists[0].items.length + ' items. Choose Smart Scan to continue.'
         : 'Spotify didn’t share any tracks from this playlist.';
     } catch (e) {
       if (!signal.aborted) status.textContent = e.message;
@@ -5730,7 +5744,7 @@ function spotifyImportDialog() {
             if (!suggestions.length) return h('li', { text: label });
             const choice = h('select', { class: 'field wide', 'aria-label': 'SoundCloud match for ' + label },
               h('option', { value: '', text: 'Skip this track' }),
-              ...suggestions.map(t => h('option', { value: t.id, text: t.title + ' · ' + tArtist(t) })));
+              ...suggestions.map(t => h('option', { value: t.id, text: t.title + ' · Uploaded by ' + (t.user?.username || 'unknown') + (t.user?.verified ? ' ✓' : '') })));
             choice.onchange = () => { resolved[index] = Number(choice.value) || null; refreshPreview(); };
             return h('li', null, h('span', { text: label }), choice);
           })));

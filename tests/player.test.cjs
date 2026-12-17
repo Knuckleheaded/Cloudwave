@@ -234,7 +234,7 @@ test('Spotify matching rejects titles from other artists and unavailable tracks'
   ];
   assert.equal(c.spotifyMatch(track, songs).id, 3);
   assert.equal(c.spotifyMatch(track, songs.slice(0,2)), null);
-  assert.equal(c.spotifyMatch(track, [{ id: 4, title: 'The Artist - Déjà Vu', user: {username: 'Label'} }]).id, 4);
+  assert.equal(c.spotifyMatch(track, [{ id: 4, title: 'The Artist - Déjà Vu', user: {username: 'Label'} }]), null);
 });
 
 test('Spotify links accept playlist URLs and reject other destinations', () => {
@@ -308,7 +308,27 @@ test('Spotify search retries with a cleaner title and preserves version checks',
   vm.runInContext(section('function spotifyText(', 'function spotifyPlaylistId('), c);
   const track = { title:'Str8 Like Dat (feat. Guest)', artist:'Lil Shine', duration:181000 };
   assert.equal((await c.spotifySearch(track, new AbortController().signal)).match.id, 2);
-  assert.deepEqual(calls, ['Lil Shine Str8 Like Dat (feat. Guest)', 'Lil Shine Str8 Like Dat']);
+  assert.deepEqual(calls, ['Lil Shine Str8 Like Dat (feat. Guest)', 'Lil Shine Str8 Like Dat', 'Str8 Like Dat Lil Shine', 'Str8 Like Dat']);
   assert.equal(c.spotifyMatch(track, [{id:3,title:'Str8 Like Dat (Slowed)',duration:220000,user:{username:'Lil Shine'}}]), null);
   assert.equal(c.spotifyMatch(track, [{id:3,title:'Str8 Like Dat',duration:220000,user:{username:'Lil Shine'}}]), null);
+});
+
+test('Spotify Smart Scan prefers verified artists over earlier uploader lookalikes', async () => {
+  const c = setup();
+  const calls = [];
+  c.playable = t => Boolean(t?.title);
+  c.enc = encodeURIComponent;
+  const song = {title:'Never Let Me Go', artist:'Llondon Actress', duration:180000};
+  const lookalike = {id: 1, title: song.title, duration:180000, user:{username: song.artist, permalink:'fan-music'}};
+  const assumed = {id: 2, title: song.title, duration:180000, user:{username: song.artist, permalink:'llondon-actress'}};
+  const verified = {id: 3, title: song.title, duration:180000, user:{username:'LLONDON', full_name:song.artist, verified:true}};
+  const prefixOnly = {id: 4, title: song.artist + ' - ' + song.title, duration:180000, user:{username:'Reuploads'}};
+  c.api = async () => {
+    calls.push(1);
+    return {collection: calls.length === 1 ? [lookalike, assumed, prefixOnly] : [verified]};
+  };
+  vm.runInContext(section('function spotifyText(', 'function spotifyPlaylistId('), c);
+  assert.equal(c.spotifyMatch(song,[lookalike,prefixOnly]),null);
+  assert.equal((await c.spotifySearch(song,new AbortController().signal)).match.id,3);
+  assert.equal(calls.length,2);
 });
