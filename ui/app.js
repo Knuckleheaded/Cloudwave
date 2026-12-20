@@ -640,6 +640,26 @@ function toggleLibrary() {
   clearTimeout(toggleLibrary.t);
   toggleLibrary.t = setTimeout(() => b.classList.remove('sb-anim'), 260);
 }
+function setupLibraryGroups() {
+  for (const button of $$('#sidebar button.sb-group')) {
+    const id = button.getAttribute('aria-controls');
+    const box = document.getElementById(id);
+    const key = id + '-collapsed';
+    const paint = () => {
+      box.inert = S.set[key] === true;
+      button.setAttribute('aria-expanded', String(!box.inert));
+      button.title = (box.inert ? 'Expand ' : 'Collapse ') + button.textContent;
+    };
+    button.onclick = () => {
+      // Enable transitions only after the first click, never during startup.
+      button.classList.add('sb-animated');
+      S.set[key] = !box.inert;
+      paint();
+      saveSettings();
+    };
+    paint();
+  }
+}
 // Drag the gap right of the library to resize it; dragging it narrow enough folds it into the rail
 function setupLibraryGrip() {
   const g = document.getElementById('sb-grip');
@@ -904,6 +924,7 @@ async function allPages(next, project = x => x, current = () => true) {
   return items;
 }
 const likeBusy = new Set();
+let refreshPickerLike = null;
 let likeEdits = null;
 async function loadLiked() {
   const edits = likeEdits = new Map(), me = S.me;
@@ -926,11 +947,19 @@ function setLiked(id, on) {
 function paintLikes() {
   const on = S.current && S.liked.has(S.current.id);
   if (S.me) for (const el of $$('.liked-total')) el.textContent = ' • ' + fmtCount(S.me.likes_count ?? S.liked.size) + ' songs';
-  for (const b of [$('#pl-like'), $('#np-like')]) { b.classList.toggle('on', !!on); setIcon(b, on ? 'check' : 'plus-c'); b.title = on ? 'Remove from Liked Songs' : 'Save to Liked Songs'; }
+  for (const b of [$('#pl-like'), $('#np-like')]) { b.classList.toggle('on', !!on); setIcon(b, on ? 'check' : 'plus-c'); b.title = on ? 'Add to playlist or remove from Liked Songs' : 'Save to Liked Songs'; }
+  refreshPickerLike?.();
   $('#liked-count').textContent = S.me ? `Playlist · ${fmtCount(S.me.likes_count ?? S.liked.size)} songs` : 'Playlist';
 }
-async function toggleLike(t) {
+function playerLike(e) {
+  const t = S.current;
   if (!t || !S.me) return;
+  if (S.liked.has(t.id)) openSavePicker(t, e.currentTarget);
+  else return toggleLike(t);
+}
+async function toggleLike(t, quiet = false) {
+  if (!t || !S.me) return;
+  const account = S.me;
   const on = S.liked.has(t.id);
   if (likeBusy.has(t.id)) return;
   likeBusy.add(t.id);
@@ -941,11 +970,13 @@ async function toggleLike(t) {
   });
   try {
     await api(`/users/${S.me.id}/track_likes/${t.id}`, on ? 'DELETE' : 'PUT');
-    toast(on ? 'Removed from Liked Songs' : 'Added to Liked Songs');
+    if (!quiet) toast(on ? 'Removed from Liked Songs' : 'Added to Liked Songs');
+    return true;
   } catch (e) {
-    if (S.me) setLiked(t.id, on);
+    if (S.me === account) setLiked(t.id, on);
     toast('Could not update like: ' + e.message, true);
-  } finally { likeBusy.delete(t.id); }
+    return false;
+  } finally { likeBusy.delete(t.id); refreshPickerLike?.(); }
 }
 
 // =============================================================================================
@@ -1327,7 +1358,7 @@ function playlistCover(p, tracks = p.tracks) {
 }
 const plArt = (p, size = 'large') => artUrl(playlistCover(p), size);
 
-function newPlaylistDialog(tracks = [], open = !tracks.length) {
+function newPlaylistDialog(tracks = [], open = !tracks.length, onCreated) {
   const name = h('input', { class: 'field wide', placeholder: 'My playlist', maxlength: '100' });
   let priv = true;
   const sw = h('button', { class: 'switch on', role: 'switch', 'aria-label': 'Private' });
@@ -1346,6 +1377,7 @@ function newPlaylistDialog(tracks = [], open = !tracks.length) {
       const p = await post('/pl/create', { title, sharing: priv ? 'private' : 'public', tracks: tracks.map((t) => Number(t.id)) });
       close();
       toast(`Created “${(p && p.title) || title}”`);
+      onCreated?.(p);
       await loadPlaylists();
       if (open && p && p.id) go({ v: 'playlist', id: p.id });
     } catch (e) { create.disabled = false; toast('Couldn’t create playlist: ' + e.message, true); }
@@ -1353,6 +1385,231 @@ function newPlaylistDialog(tracks = [], open = !tracks.length) {
   create.onclick = submit;
   name.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
   setTimeout(() => name.focus(), 0);
+}
+
+// Library summaries omit membership. Keep only IDs, briefly, for repeat opens.
+const playlistContents = new WeakMap();
+async function pickerContains(p, id, signal) {
+  let cached = playlistContents.get(p);
+  if (!cached || cached.until < Date.now()) {
+    const full = await api(playlistPath(p.id), 'GET', undefined, signal);
+    if (signal.aborted || Number(full?.id) !== Number(p.id) || !isMine(full) || full.is_album) throw Error('Unavailable');
+    const ids = playlistCopyTracks(full);
+    cached = { ids, until: Date.now() + 60000 };
+    playlistContents.set(p, cached);
+    p.track_count = ids.length;
+    if (!playlistCover(p)) p.calculated_artwork_url = playlistCover(full);
+  }
+  return cached.ids.includes(Number(id));
+}
+
+async function savePickerChanges(rows, t, account) {
+  let failed = false, refresh = false;
+  for (const row of rows) {
+    if (S.me !== account) return false;
+    if (row.saved == null || row.saved === row.checked) continue;
+    const p = row.p;
+    try {
+      if (!p) {
+        if (S.liked.has(t.id) !== row.checked && !await toggleLike(t, true)) { failed = true; continue; }
+        refresh ||= S.route.v === 'liked';
+      } else {
+        if (!isMine(p) || p.is_album || playlistRemoved(p.id)) throw Error('Playlist unavailable');
+        const result = await post(row.checked ? '/pl/add' : '/pl/remove', { id: Number(p.id), tracks: [Number(t.id)] });
+        if (S.me !== account) return false;
+        const current = S.playlists.find(x => Number(x.id) === Number(p.id)) || p;
+        playlistContents.delete(p);
+        playlistContents.delete(current);
+        current.track_count = p.track_count = result.count;
+        current.last_modified = p.last_modified = new Date().toISOString();
+        refresh ||= S.route.v === 'playlist' && Number(S.route.id) === Number(p.id);
+      }
+      row.saved = row.checked;
+    } catch (e) {
+      failed = true;
+      toast('Couldn’t update “' + row.name + '” — ' + e.message, true);
+    }
+  }
+  if (refresh && S.me === account) render();
+  return !failed;
+}
+
+function openSavePicker(t, anchor) {
+  if (refreshPickerLike) return;
+  const account = S.me, controller = new AbortController(), { signal } = controller;
+  const liked = { name: 'Liked Songs', saved: S.liked.has(t.id), checked: S.liked.has(t.id) };
+  const rows = ownPlaylists().filter(p => !p.is_album && p.id)
+    .sort((a, b) => (Date.parse(b.last_modified) || 0) - (Date.parse(a.last_modified) || 0))
+    .map(p => ({ p, name: p.title || 'Playlist', folder: folderOf(p.id), saved: null, checked: false }));
+  const layer = h('div', { class: 'save-layer' });
+  const panel = h('div', { class: 'save-panel', role: 'dialog', 'aria-label': 'Add to playlist' });
+  const filter = h('input', { type: 'search', placeholder: 'Find a playlist', 'aria-label': 'Find a playlist', maxlength: 100 });
+  const list = h('div', { class: 'save-list' });
+  const cancel = h('button', { text: 'Cancel', onclick: () => close() });
+  const done = h('button', { class: 'save-done', text: 'Done', hidden: true });
+  let saving = false, flyout, folderTimer;
+  function hideFolder() {
+    clearTimeout(folderTimer);
+    flyout?.remove();
+    flyout = null;
+    panel.classList.remove('save-behind');
+    $('.save-active', panel)?.classList.remove('save-active');
+  }
+  function close() {
+    if (saving) return;
+    hideFolder();
+    controller.abort();
+    refreshPickerLike = null;
+    layer.remove();
+    anchor.focus({ preventScroll: true });
+  }
+  const section = text => h('div', { class: 'save-heading', text });
+  const create = folder => h('button', { class: 'save-new', onclick: () => {
+    newPlaylistDialog([t], false, p => {
+      if (signal.aborted || account !== S.me) return;
+      if (folder) moveToFolder(p.id, folder.id);
+      rows.unshift({ p: librarySummary(p), name: p.title || 'Playlist', folder, saved: true, checked: true });
+      filter.value = '';
+      paint();
+    });
+  } }, ic('plus'), 'New playlist');
+  function updateDone() {
+    done.hidden = ![liked, ...rows].some(row => row.saved != null && row.saved !== row.checked);
+  }
+  function option(row) {
+    const p = row.p;
+    const count = p ? p.track_count : account.likes_count ?? S.liked.size;
+    const art = p ? (playlistCover(p) ? imgEl(plArt(p), 'save-art') : h('div', { class: 'save-art' }, ic('queue'))) : likedArt('save-art');
+    const button = h('button', { class: 'save-row', role: 'checkbox', 'aria-checked': String(row.checked),
+      title: row.name, disabled: (row.saved == null && !row.error) || (!p && likeBusy.has(t.id)),
+      onclick: () => {
+        if (row.error) { check(row); return; }
+        row.checked = !row.checked;
+        for (const el of row.buttons) el.setAttribute('aria-checked', String(row.checked));
+        updateDone();
+      } }, art,
+      h('div', { class: 'save-meta' }, h('b', { text: row.name }),
+        h('span', null, !p ? ic('pin') : p.sharing === 'private' ? ic('lock') : null,
+          row.error ? 'Couldn’t load · Retry' : row.saved == null ? 'Checking…' : fmtCount(count || 0) + (count === 1 ? ' song' : ' songs'))),
+      h('span', { class: 'save-mark' }, ic('check')));
+    row.buttons = (row.buttons || []).filter(el => el.isConnected);
+    row.buttons.push(button);
+    return button;
+  }
+  function showFolder(folder, button) {
+    hideFolder();
+    button.classList.add('save-active');
+    const items = rows.filter(row => row.folder === folder);
+    flyout = h('div', { class: 'save-panel save-folder', role: 'group', 'aria-label': folder.name },
+      h('button', { class: 'save-back', onclick: () => { hideFolder(); button.focus(); } }, ic('back'), folder.name),
+      create(folder), h('div', { class: 'save-list' }, section('Recently updated'), ...items.map(option)));
+    layer.append(flyout);
+    const w = layer.clientWidth, height = layer.clientHeight;
+    const x = panel.offsetLeft, width = panel.offsetWidth;
+    const left = x >= width + 8 ? x - width : x + width;
+    const compact = left + width > w - 8;
+    if (compact) panel.classList.add('save-behind');
+    flyout.style.left = (compact ? x : left) + 'px';
+    const y = button.getBoundingClientRect().top * height / innerHeight;
+    flyout.style.top = clamp(y, 8, height - flyout.offsetHeight - 8) + 'px';
+  }
+  function folderButton(f) {
+    const count = rows.filter(row => row.folder === f).length;
+    const b = h('button', { class: 'save-row', 'aria-haspopup': 'true', onclick: () => showFolder(f, b),
+      onmouseenter: () => { clearTimeout(folderTimer); folderTimer = setTimeout(() => showFolder(f, b), 180); },
+      onmouseleave: () => clearTimeout(folderTimer),
+      onkeydown: e => { if (e.key === 'ArrowRight') { showFolder(f, b); $('button', flyout).focus(); } } },
+      h('div', { class: 'save-art' }, ic('folder')),
+      h('div', { class: 'save-meta' }, h('b', { text: f.name }), h('span', { text: count + (count === 1 ? ' playlist' : ' playlists') })), ic('chevron'));
+    return b;
+  }
+  function paint() {
+    hideFolder();
+    const q = filter.value.trim().toLowerCase();
+    const matches = row => row.name.toLowerCase().includes(q);
+    const saved = [liked, ...rows].filter(row => row.saved && matches(row));
+    const recent = [liked, ...rows].filter(row => !row.saved && (q || !row.folder) && matches(row));
+    const folders = S.folders.filter(matches);
+    list.replaceChildren();
+    if (saved.length) list.append(section('Saved in'), ...saved.map(option));
+    if (recent.length || folders.length) list.append(section('Recently updated'), ...folders.map(folderButton), ...recent.map(option));
+    if (!list.childElementCount) list.append(section('No playlists match'));
+    updateDone();
+  }
+  async function check(row) {
+    row.error = false;
+    for (const el of row.buttons || []) el.disabled = true;
+    try { row.checked = row.saved = await pickerContains(row.p, t.id, signal); }
+    catch { row.error = true; }
+    if (signal.aborted) return;
+    for (const el of [...(row.buttons || [])]) if (el.isConnected) el.replaceWith(option(row));
+  }
+  refreshPickerLike = () => {
+    if (saving) return;
+    if (liked.saved === liked.checked) liked.checked = S.liked.has(t.id);
+    liked.saved = S.liked.has(t.id);
+    for (const el of [...(liked.buttons || [])]) if (el.isConnected) el.replaceWith(option(liked));
+    updateDone();
+  };
+  done.onclick = async () => {
+    if (saving) return;
+    hideFolder();
+    saving = panel.inert = true;
+    done.textContent = 'Saving…';
+    const ok = await savePickerChanges([liked, ...rows], t, account);
+    saving = panel.inert = false;
+    if (ok || S.me !== account) {
+      close();
+      if (ok) toast('Changes saved');
+    } else {
+      done.textContent = 'Retry';
+      paint();
+    }
+  };
+  filter.oninput = () => { paint(); list.scrollTop = 0; };
+  list.onscroll = hideFolder;
+  panel.append(section('Add to playlist'), h('label', { class: 'save-search' }, ic('search'), filter),
+    create(null), list, h('div', { class: 'save-actions' }, cancel, done));
+  layer.append(panel);
+  document.body.append(layer);
+  layer.onmousedown = e => { if (e.target === layer) close(); };
+  window.addEventListener('keydown', e => {
+    if ($('.pop-back')) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (flyout) hideFolder(); else close();
+    } else if (e.key === 'Tab') {
+      const controls = $$('button:enabled, input', layer).filter(el => el.offsetWidth > 0);
+      if (controls.length) {
+        e.preventDefault();
+        const index = controls.indexOf(document.activeElement);
+        controls[(index + (e.shiftKey ? -1 : 1) + controls.length) % controls.length].focus();
+      }
+    }
+    e.stopPropagation();
+  }, { capture: true, signal });
+  window.addEventListener('resize', close, { signal });
+  paint();
+  const rect = anchor.getBoundingClientRect(), width = layer.clientWidth, height = layer.clientHeight;
+  const x = rect.right * width / innerWidth, y = rect.top * height / innerHeight;
+  panel.style.left = clamp(x - panel.offsetWidth, 8, width - panel.offsetWidth - 8) + 'px';
+  if (y >= panel.offsetHeight + 14) {
+    panel.style.bottom = (height - y + 6) + 'px';
+    panel.style.maxHeight = Math.min(490, y - 14) + 'px';
+  } else {
+    const top = clamp(rect.bottom * height / innerHeight + 6, 8, height - panel.offsetHeight - 8);
+    panel.style.top = top + 'px';
+    panel.style.maxHeight = Math.min(490, height - top - 8) + 'px';
+  }
+  filter.focus({ preventScroll: true });
+  // Limit concurrent reads and cancel outstanding work when the picker closes.
+  const queue = rows.slice();
+  async function worker() {
+    while (queue.length && !signal.aborted && S.me === account) await check(queue.shift());
+  }
+  Promise.all([worker(), worker(), worker()]).then(() => {
+    if (!signal.aborted && !saving && !flyout && !list.scrollTop && !list.matches(':hover, :focus-within')) paint();
+  });
 }
 
 function addToPlaylistDialog(tracks) {
@@ -1378,6 +1635,7 @@ function addToPlaylistDialog(tracks) {
     busy = true;
     try {
       const r = await post('/pl/add', { id: Number(p.id), tracks: tracks.map((t) => Number(t.id)) });
+      playlistContents.delete(p);
       close();
       toast(r && r.added ? `Added to “${p.title}”` : `Already in “${p.title}”`);
       if (r && typeof r.count === 'number') p.track_count = r.count;
@@ -1395,6 +1653,7 @@ async function removeFromPlaylist(pid, t) {
     await post('/pl/remove', { id: Number(pid), tracks: [Number(t.id)] });
     toast(`Removed “${t.title}”`);
     const p = S.playlists.find((x) => Number(x.id) === Number(pid));
+    if (p) playlistContents.delete(p);
     if (p && p.track_count) p.track_count--;
     if (S.route.v === 'playlist' && Number(S.route.id) === Number(pid)) render();
   } catch (e) { toast('Couldn’t remove: ' + e.message, true); }
@@ -2941,7 +3200,7 @@ function openComposer() {
     h('div', { class: 'cm-compose-head' },
       imgEl(artUrl(S.me.avatar_url, 'small'), 'cm-av'),
       h('span', { class: 'cm-at' }, ic('clock'), fmtTime(ts)),
-      h('span', { class: 'cm-on-track', text: t.title || '' }),
+      h('span', { class: 'cm-on-track', text: t.title || '', oncontextmenu: (e) => trackMenu(e, t) }),
       h('button', { class: 'cm-x', title: 'Close (Esc)', onclick: () => closeComposer(true) }, ic('x'))),
     h('div', { class: 'cm-row' }, input, send),
     h('div', { class: 'cm-foot' }, h('span', {}, ic('globe'), 'Public on SoundCloud'), count));
@@ -3274,7 +3533,7 @@ async function render() {
 const alive = (tok) => tok === viewTok;
 function maybeAutoplay(tracks, ctx) { if (S.autoplay) { S.autoplay = false; playFrom(tracks, 0, ctx); } }
 
-function heroEl({ art, artNode, type, title, sub, round, editArt, cover }) {
+function heroEl({ art, artNode, type, title, sub, round, editArt, cover, track }) {
   // editArt: your own playlist's cover, with an "Edit photo" veil on hover (artNode, if given,
   // is shown under the veil instead of a picture: the ★ playlists' tiles)
   const a = editArt
@@ -3287,6 +3546,7 @@ function heroEl({ art, artNode, type, title, sub, round, editArt, cover }) {
     if (links.length) showMenu(e, links);
   });
   const el = h('div', { class: 'hero' }, a, h('div', { class: 'hero-meta' }, h('div', { class: 'hero-type' }, ...[].concat(type)), h('div', { class: 'hero-title', text: title }), h('div', { class: 'hero-sub' }, ...[].concat(sub || []))));
+  if (track) el.addEventListener('contextmenu', (e) => trackMenu(e, track, null, a.contains(e.target)));
   if (art) dominant(art).then((c) => { if (c) el.style.setProperty('--hero', c.join(', ')); });
   return el;
 }
@@ -3748,7 +4008,8 @@ function notifRow(a, seen, done) {
     }) }, imgEl(isPl ? plArt(tgt) : tArt(tgt, 'large')), isPl ? null : h('span', { class: 'notif-play' }, ic('play')));
   }
   const body = String((a.comment && a.comment.body) || '').trim();
-  return h('div', { class: 'notif' + (notifTime(a) > seen ? ' unread' : '') },
+  return h('div', { class: 'notif' + (notifTime(a) > seen ? ' unread' : ''),
+    oncontextmenu: !a.playlist && isTrack(tgt) ? (e) => trackMenu(e, tgt) : null },
     h('button', { class: 'notif-av', title: u.username || '', onclick: openUser }, imgEl(artUrl(u.avatar_url, 'large'))),
     h('div', { class: 'notif-body' },
       h('div', { class: 'notif-msg' }, h('b', { class: 'linky', text: u.username || 'Someone', onclick: openUser }), ' ', h('span', { text: notifText(a) })),
@@ -4009,7 +4270,7 @@ const VIEWS = {
       add: async (t) => {
         const r = await post('/pl/add', { id: Number(p.id), tracks: [Number(t.id)] });
         ids.add(Number(t.id));
-        if (r && typeof r.count === 'number') { p.track_count = r.count; const sp = S.playlists.find((x) => Number(x.id) === Number(p.id)); if (sp) sp.track_count = r.count; }
+        if (r && typeof r.count === 'number') { p.track_count = r.count; const sp = S.playlists.find((x) => Number(x.id) === Number(p.id)); if (sp) { sp.track_count = r.count; playlistContents.delete(sp); } }
         if (r && r.added === 0) { toast(`Already in “${p.title}”`); return; }
         list.addTrack(t);
         count.textContent = countText();
@@ -4050,7 +4311,7 @@ const VIEWS = {
     if (tracks.length) extra.push(h('button', { class: 'iconbtn', title: 'Add all songs to a playlist', onclick: () => addToPlaylistDialog(tracks) }, ic('plus-c')));
     extra.push(h('button', { class: 'iconbtn', title: 'Open on SoundCloud', onclick: () => sendIpc(`open:https://soundcloud.com/discover/sets/track-stations:${id}`) }, ic('ext')));
     el.replaceChildren(
-      heroEl({ art, type: [ic('station'), ' Track station'], title: name, sub: [...based, `${seed ? '• ' : ''}${tracks.length} songs, ${fmtTotal(tracks)}`] }),
+      heroEl({ art, track: seed, type: [ic('station'), ' Track station'], title: name, sub: [...based, `${seed ? '• ' : ''}${tracks.length} songs, ${fmtTotal(tracks)}`] }),
       actionsEl(tracks, ctx, extra),
       tracks.length ? trackList(tracks, ctx, null, { date: 'Released' })
         : h('div', { class: 'empty' }, ic('station'), h('h3', { text: 'No station for this song yet' }), h('p', { text: 'SoundCloud hasn’t found similar songs for it.' })));
@@ -4465,10 +4726,10 @@ function folderMenu(e, f) {
 function librarySummary(p) {
   if (!p) return null;
   const { id, urn, kind, user_id, title, short_title, is_album,
-    track_count, sharing, permalink_url, user } = p;
+    track_count, sharing, permalink_url, last_modified, user } = p;
   return { id, urn, kind, user_id, title, short_title, is_album,
     artwork_url: p.artwork_url, calculated_artwork_url: playlistCover(p),
-    track_count, sharing, permalink_url,
+    track_count, sharing, permalink_url, last_modified,
     user: user && { id: user.id, username: user.username, avatar_url: user.avatar_url } };
 }
 let libraryRequest = 0;
@@ -4528,10 +4789,12 @@ function showMenu(e, children) {
   const m = $('#ctxmenu');
   m.replaceChildren(...children.filter(Boolean));
   m.hidden = false;
-  const r = m.getBoundingClientRect(), zoom = num(S.set.scale, 0.75, 1.5, 1);
+  const zoom = num(S.set.scale, 0.75, 1.5, 1);
+  m.style.maxHeight = (innerHeight / zoom - 16) + 'px';
+  m.scrollTop = 0;
   const x = e.clientX / zoom, y = e.clientY / zoom;
-  m.style.left = clamp(x, 8, innerWidth / zoom - r.width - 8) + 'px';
-  m.style.top = clamp(y, 8, innerHeight / zoom - r.height - 8) + 'px';
+  m.style.left = clamp(x, 8, innerWidth / zoom - m.offsetWidth - 8) + 'px';
+  m.style.top = clamp(y, 8, innerHeight / zoom - m.offsetHeight - 8) + 'px';
 }
 function playlistMenu(e, p) {
   e.stopPropagation();
@@ -4579,13 +4842,13 @@ function coverLinkItems(src) {
   ];
 }
 function coverMenu(e) {
-  const t = S.current;
-  if (!coverSrc(t)) return;
-  showMenu(e, [
-    menuItem('download', 'Save image', () => saveCover(t)),
-    menuItem('copy', 'Copy image', () => copyCover(t)),
-    ...coverLinkItems(coverSrc(t)),
-  ]);
+  if (S.current) trackMenu(e, S.current, null, true);
+}
+function bindPlayerMenus() {
+  for (const el of $$('.mini-wrap, #disc-wrap, .imm-wrap')) el.addEventListener('contextmenu', coverMenu);
+  for (const el of $$('.pl-meta, .np-titles, .imm-meta, #np-info')) {
+    el.addEventListener('contextmenu', (e) => { if (S.current) trackMenu(e, S.current); });
+  }
 }
 async function saveCover(t) {
   const src = coverSrc(t), name = enc([tArtist(t), t.title].filter(Boolean).join(' - '));
@@ -4622,10 +4885,25 @@ function copyCover(t) {
   png.catch(() => {}); // a failure is reported once, below
   navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]).then(() => toast('Picture copied'), () => toast('Couldn’t copy the picture', true));
 }
-function trackMenu(e, t, list) {
+async function trackMenu(e, t, list, withCover = false) {
+  // Stats only store IDs, and some shelves have partial track metadata.
+  if (!t.permalink_url && Number.isSafeInteger(Number(t.id)) && Number(t.id) > 0) {
+    const loading = h('div', { class: 'ctx-label', text: 'Loading song…' });
+    showMenu(e, [loading]);
+    const [full] = await hydrate([{ id: Number(t.id) }]);
+    if (!loading.isConnected) return; // Closed or another song was selected.
+    if (full) t = full;
+    else if (!t.title) { closeMenu(); toast('Song unavailable', true); return; }
+  }
   const item = menuItem;
   const liked = S.liked.has(t.id);
   const ownPl = list && list.ctx && list.ctx.ownPl;
+  const navigate = (route) => {
+    if (WR.el) WR.close();
+    if (!$('#modal').hidden) closeModal();
+    if (document.body.classList.contains('immersive')) toggleImmersive();
+    go(route);
+  };
   showMenu(e, [
     item('play', 'Play', () => playFrom([t], 0, { name: t.title })),
     item('play-next', 'Play next', () => playNext(t)),
@@ -4637,10 +4915,16 @@ function trackMenu(e, t, list) {
     !repostBlock(t) ? item('repost', isReposted(t) ? 'Remove repost' : 'Repost', () => toggleRepost(t)) : null,
     h('div', { class: 'ctx-stars' }, starsEl(() => ratingOf(t), (n) => { closeMenu(); rate(t, n); }, '', t.id)),
     h('hr'),
-    item('station', 'Go to station', () => go({ v: 'station', id: Number(t.id) })),
-    t.user ? item('user', 'Go to artist', () => go({ v: 'user', id: t.user.id })) : null,
+    item('station', 'Go to station', () => navigate({ v: 'station', id: Number(t.id) })),
+    t.user ? item('user', 'Go to artist', () => navigate({ v: 'user', id: t.user.id })) : null,
     t.permalink_url ? item('ext', 'Open on SoundCloud', () => sendIpc('open:' + t.permalink_url)) : null,
     t.permalink_url ? item('link', 'Copy link', () => navigator.clipboard.writeText(t.permalink_url).then(() => toast('Link copied'), () => toast('Clipboard unavailable', true))) : null,
+    ...(withCover && coverSrc(t) ? [
+      h('hr'),
+      item('download', 'Save image', () => saveCover(t)),
+      item('copy', 'Copy image', () => copyCover(t)),
+      ...coverLinkItems(coverSrc(t)),
+    ] : []),
   ]);
 }
 
@@ -6055,7 +6339,7 @@ function openWrapped(Y = wrapYear()) {
         } catch (e) { toast('Couldn’t play that: ' + e.message, true); }
       };
       slide('', k(`Your top songs of ${Y}`),
-        h('div', { class: 'wr-list' }, ...w.songs.map((s, i) => h('button', { class: 'wr-row', title: 'Play', onclick: () => play(i) },
+        h('div', { class: 'wr-list' }, ...w.songs.map((s, i) => h('button', { class: 'wr-row', title: 'Play', onclick: () => play(i), oncontextmenu: (e) => trackMenu(e, { id: s.id }) },
           h('b', { class: 'wr-rank', text: String(i + 1) }), imgEl(artUrl(s.art, 't300x300'), 'wr-art'),
           h('div', { class: 'wr-meta' }, h('b', { text: s.t || 'Unknown song' }), h('span', { text: s.a })),
           h('span', { class: 'wr-num', text: plural(s.n, 'play') })))),
@@ -6114,7 +6398,8 @@ function openWrapped(Y = wrapYear()) {
   back.onclick = () => show(at - 1);
   next.onclick = () => (at === slides.length - 1 ? WR.close() : show(at + 1));
   const onKey = (e) => {
-    if (e.key === 'Escape') WR.close();
+    if (e.key === 'Escape' && !$('#ctxmenu').hidden) closeMenu();
+    else if (e.key === 'Escape') WR.close();
     else if (e.key === 'ArrowRight' || e.key === 'PageDown') { if (at < slides.length - 1) show(at + 1); }
     else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { if (at > 0) show(at - 1); }
     else return;
@@ -6228,7 +6513,7 @@ function statsSection() {
         playFrom(list, Math.max(0, idx), { name: 'Your most played' });
       } catch (e) { toast('Couldn’t play that: ' + e.message, true); }
     };
-    const songRow = ([, v], i) => h('button', { class: 'stat-row', title: 'Play', onclick: () => playTop(i) },
+    const songRow = ([id, v], i) => h('button', { class: 'stat-row', title: 'Play', onclick: () => playTop(i), oncontextmenu: (e) => trackMenu(e, { id }) },
       h('span', { class: 'stat-rank', text: String(i + 1) }), imgEl(artUrl(v.art, 'large'), 'stat-art'),
       h('div', { class: 'stat-meta' }, h('b', { text: v.t || 'Unknown song' }), h('span', { text: v.a })),
       h('span', { class: 'stat-num', text: `${v.n} play${v.n === 1 ? '' : 's'}` }));
@@ -6697,6 +6982,7 @@ function wire() {
   $('.sb-item[data-route="liked"]').dataset.key = 'liked';
   $('.sb-item[data-route="liked"]').onclick = () => go({ v: 'liked' });
   $('#sb-lib').onclick = toggleLibrary;
+  setupLibraryGroups();
   setupLibraryGrip();
   new ResizeObserver(() => fitLayout()).observe(document.body); // window size and UI scale changes
   const doSearch = debounce((q) => {
@@ -6743,8 +7029,7 @@ function wire() {
   $('#cm-pop').addEventListener('pointerleave', () => { CM.hover = false; hideCmPopSoon(); });
   // clicking elsewhere closes an empty composer (one with text stays until Esc or ×)
   document.addEventListener('click', (e) => { if (CM.composer && !e.target.closest('.cm-compose, #btn-comment')) closeComposer(false); });
-  $('#pl-like').onclick = () => toggleLike(S.current);
-  $('#np-like').onclick = () => toggleLike(S.current);
+  $('#pl-like').onclick = $('#np-like').onclick = playerLike;
   $('#btn-mute').onclick = () => { S.set.muted = !S.set.muted; paintVolume(); saveSettings(); };
   $('#btn-eq').onclick = () => openSettings('audio');
   // shows or hides what's on screen: opening it by hand works even on a window too narrow for it
@@ -6757,7 +7042,7 @@ function wire() {
   $('#btn-mini').onclick = () => { trayState(); sendIpc('mini'); };
   $('#imm-close').onclick = toggleImmersive;
   $('#disc').onclick = toggleImmersive;
-  for (const el of [$('#disc'), $('#mini-disc'), $('#immersive .imm-disc')]) el.addEventListener('contextmenu', coverMenu);
+  bindPlayerMenus();
   const goArtist = () => { const t = S.current; if (t && t.user) go({ v: 'user', id: t.user.id }); };
   $('#pl-artist').onclick = goArtist;
   $('#np-artist').onclick = goArtist;

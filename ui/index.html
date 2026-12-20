@@ -115,10 +115,10 @@
     <div class="sb-head"><button class="sb-lib" id="sb-lib" title="Collapse Your Library"><svg class="ic"><use href="#i-lib"/></svg><span>Your Library</span></button><button class="round ghost sb-new" id="sb-new" title="Create playlist or folder"><svg class="ic"><use href="#i-plus"/></svg></button></div>
     <div class="sb-scroll" id="sb-scroll">
       <button class="sb-item" data-route="liked" title="Liked Songs"><div class="sb-art liked-art"><svg class="ic"><use href="#i-heart"/></svg></div><div class="sb-meta"><div class="sb-title">Liked Songs</div><div class="sb-sub" id="liked-count">Playlist</div></div></button>
-      <div class="sb-group">Star Ratings</div>
-      <div id="sb-rated"></div>
-      <div class="sb-group" id="sb-pl-group">Playlists</div>
-      <div id="sb-playlists"><div class="skeleton-line"></div><div class="skeleton-line"></div><div class="skeleton-line"></div></div>
+      <button class="sb-group" aria-controls="sb-rated" aria-expanded="true">Star Ratings<svg class="ic" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+      <div class="sb-section"><div id="sb-rated"></div></div>
+      <button class="sb-group" id="sb-pl-group" aria-controls="sb-playlists" aria-expanded="true">Playlists<svg class="ic" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+      <div class="sb-section"><div id="sb-playlists"><div class="skeleton-line"></div><div class="skeleton-line"></div><div class="skeleton-line"></div></div></div>
     </div>
   </aside>
   <div class="sb-grip" id="sb-grip" role="separator" aria-orientation="vertical" title="Drag to resize Your Library · double-click to fold it"></div>

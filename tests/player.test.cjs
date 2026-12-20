@@ -28,6 +28,30 @@ function setup() {
   ].join('\n'), ctx);
   return ctx;
 }
+test('library sections collapse independently and restore saved visibility', () => {
+  const c = setup();
+  const boxes = { 'sb-rated': {}, 'sb-playlists': {} };
+  const buttons = Object.keys(boxes).map(id => ({
+    textContent: id, classList: new Set(), getAttribute: () => id, setAttribute(key, value) { this[key] = value; }
+  }));
+  c.document = {getElementById: id => boxes[id]};
+  c.$$ = () => buttons;
+  vm.runInContext(section('function setupLibraryGroups(', 'function setupLibraryGrip('), c);
+  c.setupLibraryGroups();
+  assert.equal(buttons[0].classList.has('sb-animated'), false);
+  buttons[0].onclick();
+  assert.equal(buttons[0].classList.has('sb-animated'), true);
+  assert.equal(boxes['sb-rated'].inert, true);
+  assert.equal(buttons[0]['aria-expanded'], 'false');
+  assert.equal(boxes['sb-playlists'].inert, false);
+  buttons[1].onclick();
+  buttons[0].onclick();
+  c.flushSettings();
+  c.S.set = c.store.get('cw.settings');
+  c.setupLibraryGroups();
+  assert.equal(buttons[0]['aria-expanded'], 'true');
+  assert.equal(boxes['sb-playlists'].inert, true);
+});
 test('last song is scoped to the listener', async () => {
   const c = setup();
   await c.saveLast();
@@ -64,6 +88,74 @@ test('like count follows success and rolls back failures', async () => {
   assert.equal(c.S.me.likes_count, 8);
   assert(c.S.liked.has(1));
 });
+test('a second click opens playlist choices even while the initial like is pending', async () => {
+  const c = setup(), writes = [], anchor = {};
+  let finish, opened;
+  c.api = (_, method) => new Promise(resolve => { writes.push(method); finish = resolve; });
+  c.openSavePicker = (track, button) => { opened = {track, button}; };
+  const first = c.playerLike({currentTarget:anchor});
+  c.playerLike({currentTarget:anchor});
+  assert.equal(opened.track, c.S.current);
+  assert.equal(opened.button, anchor);
+  assert.deepEqual(writes, ['PUT']);
+  finish();
+  await first;
+  assert(c.S.liked.has(1));
+});
+
+function pickerContext() {
+  const c = setup();
+  Object.assign(c.S, {route:{v:'home'},ratedPl:{5:50},playlists:[11,12,13].map(id=>({id,user_id:10}))});
+  c.playlistRemoved = () => false;
+  c.artRaw = url => url;
+  vm.runInContext(section('const playlistPath =','let copyingPlaylist') +
+    section('const plOwner =','const plArt =') +
+    section('const playlistContents =','function openSavePicker('), c);
+  return c;
+}
+
+test('playlist choices check complete membership and reuse IDs only until edited', async () => {
+  const c = pickerContext(), p = c.S.playlists[0], signal = new AbortController().signal;
+  let reads = 0;
+  c.api = async () => { reads++; return {...p, tracks:[{id:1}], track_count:1}; };
+  assert.equal(await c.pickerContains(p,1,signal),true);
+  assert.equal(await c.pickerContains(p,2,signal),false);
+  assert.equal(reads,1);
+  c.post = async () => ({count:0});
+  await c.savePickerChanges([{p,saved:true,checked:false}],c.S.current,c.S.me);
+  assert.equal(p.track_count,0);
+  c.api = async () => ({...p, tracks:[], track_count:5});
+  await assert.rejects(c.pickerContains(p,1,signal),/all the tracks/);
+});
+
+test('Done saves only edits and retries only failed playlists', async () => {
+  const c = pickerContext(), writes = [];
+  c.S.liked.add(1);
+  c.api = async (_,method) => writes.push(method);
+  c.post = async (path, body) => {
+    writes.push(path + body.id);
+    if (writes.length === 3) throw Error('offline');
+    return {count:2};
+  };
+  const [a,b,d] = c.S.playlists;
+  const rows = [{saved:true,checked:false},{p:a,saved:false,checked:true},
+    {p:b,saved:true,checked:false},{p:d,saved:true,checked:true},{p:d,saved:null,checked:false}];
+  assert.equal(await c.savePickerChanges(rows,c.S.current,c.S.me),false);
+  assert.equal(c.S.liked.has(1),false);
+  assert.equal(await c.savePickerChanges(rows,c.S.current,c.S.me),true);
+  assert.deepEqual(writes,['DELETE','/pl/add11','/pl/remove12','/pl/remove12']);
+});
+
+test('the picker never writes to albums, rating playlists, or other accounts', async () => {
+  const c = pickerContext(), writes = [];
+  c.post = async path => writes.push(path);
+  const rows = [{id:50,user_id:10},{id:21,user_id:10,is_album:true},{id:24,user_id:55}]
+    .map(p => ({p,saved:false,checked:true}));
+  assert.equal(await c.savePickerChanges(rows,c.S.current,c.S.me),false);
+  assert.equal(await c.savePickerChanges([{p:c.S.playlists[0],saved:true,checked:false}],c.S.current,{id:20}),false);
+  assert.deepEqual(writes,[]);
+});
+
 test('pagination stops on a repeated next link', async () => {
   const c = setup();
   c.api = async p => ({ collection: [p], next_href: 'second' });
@@ -219,6 +311,61 @@ test('Spotify export keeps playlist and track order and identifies unsupported i
   assert.equal(playlists[0].items.map(t => t.title || t.label).join(','), 'First,Podcast,Last');
   assert.equal(playlists[0].items[0].artist, 'Artist');
   assert.throws(() => c.spotifyPlaylists([{ master_metadata_track_name: 'History entry' }]), /Playlist JSON/);
+});
+
+function songMenuContext() {
+  const c = setup();
+  c.handlers = {};
+  c.$$ = selectors => selectors.split(', ').map(selector => ({
+    addEventListener(type, fn) { assert.equal(type, 'contextmenu'); c.handlers[selector] = fn; }
+  }));
+  c.h = (tag, props) => ({tag, ...props});
+  c.starsEl = () => null;
+  c.repostBlock = () => true;
+  c.menuItem = (icon, label, action) => ({label, action});
+  c.showMenu = (_, items) => {
+    for (const item of c.items || []) item.isConnected = false;
+    c.items = items.filter(Boolean);
+    for (const item of c.items) item.isConnected = true;
+  };
+  c.navigator = {clipboard:{writeText: async url => { c.copied = url; }}};
+  c.artRaw = url => url;
+  c.URL = URL;
+  vm.runInContext(section('const coverSrc =', 'async function saveCover(') +
+    section('async function trackMenu(', '// ==='), c);
+  c.bindPlayerMenus();
+  return c;
+}
+
+test('Player menus copy the clicked song and keep image actions on covers', async () => {
+  const c = songMenuContext();
+  const song = {id:1, title:'Song', permalink_url:'https://soundcloud.com/a/song', artwork_url:'https://i1.sndcdn.com/art.jpg'};
+  c.S.current = null;
+  c.handlers['.pl-meta']({});
+  assert.equal(c.items, undefined);
+  for (const selector of ['.pl-meta','.np-titles','.imm-meta','#np-info','.mini-wrap','#disc-wrap','.imm-wrap']) {
+    c.S.current = song;
+    c.handlers[selector]({});
+    c.S.current = {id:2, permalink_url:'https://soundcloud.com/b/other'};
+    await c.items.find(i => i.label === 'Copy link').action();
+    assert.equal(c.copied,song.permalink_url);
+    assert.equal(c.items.some(i => i.label === 'Copy image link'),selector.endsWith('wrap'));
+    assert.ok(c.items.some(i => i.label === 'Add to queue'));
+  }
+});
+
+test('Song menus resolve partial tracks without replacing a newer menu', async () => {
+  const c = songMenuContext();
+  const song = {id:1, title:'Song', permalink_url:'https://soundcloud.com/a/song'};
+  c.hydrate = async () => [song];
+  await c.trackMenu({}, {id:'1'});
+  await c.items.find(i => i.label === 'Copy link').action();
+  assert.equal(c.copied,song.permalink_url);
+  const pending = c.trackMenu({}, {id:1});
+  await c.trackMenu({}, {id:2, permalink_url:'https://soundcloud.com/b/other'});
+  await pending;
+  await c.items.find(i => i.label === 'Copy link').action();
+  assert.equal(c.copied,'https://soundcloud.com/b/other');
 });
 
 test('Spotify matching rejects titles from other artists and unavailable tracks', () => {
